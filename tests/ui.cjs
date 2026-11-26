@@ -43,3 +43,30 @@ test('input rule edits apply only after saving, preserve other settings and supp
   assert.equal(applied.showTray,false);
   assert.deepEqual(applied.inputSourceRules,[{name:'聊天',bundleID:'chat',defaultSourceID:null,rememberLast:true,forceEnglishPunctuation:false}]);
 });
+
+test('screenshot shortcut setting defaults off, persists toggle and escapes conflict warnings',async()=>{
+  const context=ui(), calls=[];
+  context.send=async request=>{
+    calls.push(JSON.parse(JSON.stringify(request)));
+    if(request.request?.cmd==='status')return {finderEnabled:true,login:false,screenshotWarning:'⇧⌘A 被 <App> 占用'};
+    if(request.request?.cmd==='menu_catalog')return {groups:[]};
+    return {};
+  };
+  const run=code=>vm.runInNewContext(code,context);
+  const offHtml=run(`
+    config={showTray:true,networkSpeed:false,screenshotShortcut:false};
+    model={config,menuCatalog:{groups:[]}};
+    statusInfo={finderEnabled:true,login:false,screenshotWarning:'⇧⌘A 被 <App> 占用'};
+    rpc=send;
+    settingsPage();
+  `);
+  assert.match(offHtml,/data-setting="screenshotShortcut" role="switch" aria-checked="false"/);
+  assert(!offHtml.includes('占用'));
+  await run(`config.screenshotShortcut=true; save();`);
+  const onHtml=run(`settingsPage()`);
+  assert.match(onHtml,/data-setting="screenshotShortcut" role="switch" aria-checked="true"/);
+  assert.match(onHtml,/⇧⌘A 被 &lt;App&gt; 占用/);
+  assert(!onHtml.includes('<App>'));
+  assert(calls.some(c=>c.cmd==='save_config'&&c.config.screenshotShortcut===true));
+  assert(calls.some(c=>c.request?.cmd==='apply_settings'&&c.request.config.screenshotShortcut===true));
+});

@@ -64,15 +64,22 @@ impl Engine {
     }
     fn defaults(&self) -> Value {
         let h = std::env::var("HOME").unwrap_or_default();
-        json!({"showTray":true,"networkSpeed":false,"hideOnCut":false,"confirmDelete":true,"openAfterCreate":false,"sound":false,"externalDisks":true,"cloudShortcut":false,"terminalTab":true,"showIcons":true,"groupMenus":true,"inputSourceRules":[],"disabled":[],"templates":[],"favorites":[{"name":"桌面","path":format!("{h}/Desktop")},{"name":"下载","path":format!("{h}/Downloads")},{"name":"文稿","path":format!("{h}/Documents")}],"apps":[{"name":"终端","id":"com.apple.Terminal"},{"name":"iTerm2","id":"com.googlecode.iterm2"},{"name":"VS Code","id":"com.microsoft.VSCode"},{"name":"Typora","id":"abnerworks.Typora"},{"name":"PyCharm","id":"com.jetbrains.pycharm.ce"},{"name":"IntelliJ IDEA","id":"com.jetbrains.intellij.ce"},{"name":"CLion","id":"com.jetbrains.CLion"},{"name":"Android Studio","id":"com.google.android.studio"},{"name":"Obsidian","id":"md.obsidian"}],"menuLevels":{},"menuGroupLevels":{},"menuOrder":["create","cut","paste","copy","move","favorites","open_app","info","convert","compress","extract","icons","tools"]})
+        json!({"showTray":true,"networkSpeed":false,"screenshotShortcut":false,"hideOnCut":false,"confirmDelete":true,"openAfterCreate":false,"sound":false,"externalDisks":true,"cloudShortcut":false,"terminalTab":true,"showIcons":true,"groupMenus":true,"inputSourceRules":[],"disabled":[],"templates":[],"favorites":[{"name":"桌面","path":format!("{h}/Desktop")},{"name":"下载","path":format!("{h}/Downloads")},{"name":"文稿","path":format!("{h}/Documents")}],"apps":[{"name":"终端","id":"com.apple.Terminal"},{"name":"iTerm2","id":"com.googlecode.iterm2"},{"name":"VS Code","id":"com.microsoft.VSCode"},{"name":"Typora","id":"abnerworks.Typora"},{"name":"PyCharm","id":"com.jetbrains.pycharm.ce"},{"name":"IntelliJ IDEA","id":"com.jetbrains.intellij.ce"},{"name":"CLion","id":"com.jetbrains.CLion"},{"name":"Android Studio","id":"com.google.android.studio"},{"name":"Obsidian","id":"md.obsidian"}],"menuLevels":{},"menuGroupLevels":{},"menuOrder":["create","cut","paste","copy","move","favorites","open_app","info","convert","compress","extract","icons","tools"]})
     }
     fn config(&self) -> Result<Value> {
-        self.read("config.json", self.defaults())
+        let mut v = self.read("config.json", self.defaults())?;
+        if let Some(obj) = v.as_object_mut() {
+            obj.entry("screenshotShortcut").or_insert(json!(false));
+        }
+        Ok(v)
     }
     fn save_config(&self, v: &Value) -> Result<()> {
         ensure!(v.is_object(), "配置格式错误");
         for k in ["templates", "favorites", "apps", "disabled", "menuOrder"] {
             ensure!(v[k].is_array(), "无效配置项：{k}");
+        }
+        if let Some(flag) = v.get("screenshotShortcut") {
+            ensure!(flag.is_boolean(), "无效配置项：screenshotShortcut");
         }
         if let Some(rules) = v.get("inputSourceRules") {
             let mut applications = std::collections::HashSet::new();

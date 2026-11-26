@@ -15,6 +15,7 @@ CASES = [
     ("network-speed", ["NetworkSpeedMonitor.swift"]),
     ("panel-activation", ["ToolPanel.swift", "ClipboardStore.swift", "ClipboardPanel.swift", "ClipboardStack.swift", "ClipboardCoordinator.swift", "TranslationPanel.swift", "TranslationCoordinator.swift"]),
     ("translation", ["ToolPanel.swift", "TranslationPanel.swift"]),
+    ("screen-capture", ["ScreenCaptureCoordinator.swift"]),
     ("input-source", ["InputSourceSettings.swift", "InputSourceCoordinator.swift"]),
     ("english-punctuation", ["EnglishPunctuation.swift"]),
     ("clipboard", ["ClipboardStore.swift"]),

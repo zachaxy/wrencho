@@ -77,7 +77,7 @@ func nativeWork(_ req:[String:Any])throws->[String:Any] {
     case "menu_catalog": return FinderMenu.catalog(req["config"] as? [String:Any] ?? [:])
     case "status":
         let extensions=FIFinderSyncController.isExtensionEnabled
-        return ["finderEnabled":extensions,"accessibility":AXIsProcessTrusted(),"login":SMAppService.mainApp.status == .enabled]
+        return ["finderEnabled":extensions,"accessibility":AXIsProcessTrusted(),"login":SMAppService.mainApp.status == .enabled,"screenshotWarning":controller.screenCapture.shortcutWarning ?? ""]
     case "login":if req["enabled"] as? Bool ?? false{try SMAppService.mainApp.register()}else{try SMAppService.mainApp.unregister()};return [:]
     case "apply_settings":controller.apply(req["config"] as? [String:Any] ?? [:]);return [:]
     case "preview":guard let p=paths.first else{throw failure("请选择图片")};let preview=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.Preview")!;NSWorkspace.shared.open([p],withApplicationAt:preview,configuration:NSWorkspace.OpenConfiguration());return [:]
@@ -97,6 +97,7 @@ func nativeWork(_ req:[String:Any])throws->[String:Any] {
         controller.retainPinPanel(panel)
         panel.makeKeyAndOrderFront(nil)
         return [:]
+    case "screenshot_toolbar":try controller.screenCapture.triggerNow();return ["message":"已唤起系统截屏与录屏工具栏。"]
     case "screenshot":let directory=req["dir"] as? String ?? NSTemporaryDirectory();let dest=URL(fileURLWithPath:directory).appendingPathComponent("截图-\(UUID().uuidString.prefix(8)).png");let process=Process();process.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture");process.arguments=["-i",dest.path];try process.run();return ["message":"按系统提示选择截图区域，图片将保存至当前目录。","path":dest.path]
     default:throw failure("未知系统操作：\(cmd)")
     }
@@ -108,6 +109,7 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
     let finderUI = DesktopFinderUI()
     let clipboard = ClipboardCoordinator()
     let translation = TranslationCoordinator()
+    let screenCapture = ScreenCaptureCoordinator()
     let inputSources = InputSourceCoordinator()
     let punctuation = EnglishPunctuationMonitor()
     private let networkSpeed = NetworkSpeedMonitor()
@@ -228,6 +230,7 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
     func applicationWillTerminate(_ notification:Notification) {
         teardownWebView()
         networkSpeed.stop()
+        screenCapture.stop()
         inputSources.stop()
         punctuation.stop()
         clipboard.stop()
@@ -298,6 +301,10 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
         let translate = menu.addItem(withTitle:"翻译为中文…",action:#selector(showTranslation),keyEquivalent:"t")
         translate.keyEquivalentModifierMask = [.command, .shift]
         translate.target = self
+        let captureShortcutOn = config["screenshotShortcut"] as? Bool == true
+        let capture = menu.addItem(withTitle:"截屏与录屏…",action:#selector(showScreenCapture),keyEquivalent:captureShortcutOn ? "a" : "")
+        if captureShortcutOn { capture.keyEquivalentModifierMask = [.command, .shift] }
+        capture.target = self
         let history = menu.addItem(withTitle:"剪贴板历史…",action:#selector(showClipboard),keyEquivalent:"")
         history.target = self
         let clipboardSettings = menu.addItem(withTitle:"剪贴板设置…",action:#selector(showClipboardSettings),keyEquivalent:"")
@@ -316,6 +323,7 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
         menu.popUp(positioning:nil,at:NSPoint(x:0,y:sender.bounds.minY-4),in:sender)
     }
     @objc func showTranslation() { translation.show() }
+    @objc func showScreenCapture() { try? screenCapture.triggerNow() }
     @objc func showClipboard() { clipboard.show() }
     @objc func showClipboardSettings() { clipboard.showSettings() }
     @objc func pauseClipboard() { clipboard.togglePaused() }
@@ -332,6 +340,7 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
     @objc func publish() {
         var menuConfig = config
         menuConfig.removeValue(forKey: "inputSourceRules")
+        menuConfig.removeValue(forKey: "screenshotShortcut")
         let text = encode(menuConfig)
         let board = NSPasteboard(name: NSPasteboard.Name("dev.rustclick.menuConfig"))
         board.clearContents()
@@ -340,6 +349,7 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
             Notification.Name("dev.rustclick.config"), object: text, userInfo: nil, deliverImmediately: true)
     }
     func apply(_ config:[String:Any]) {
+        screenCapture.setEnabled(config["screenshotShortcut"] as? Bool == true)
         inputSourceSettings = InputSourceSettings(config: config)
         inputSources.update(settings: inputSourceSettings)
         inputSources.start()

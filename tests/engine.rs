@@ -201,7 +201,9 @@ fn preferences_roundtrip_and_no_paid_gate() {
     let mut state = e.execute(json!({"cmd":"state"})).unwrap();
     assert_eq!(state["license"], "free");
     assert_eq!(state["config"]["networkSpeed"], false);
+    assert_eq!(state["config"]["screenshotShortcut"], false);
     state["config"]["networkSpeed"] = json!(true);
+    state["config"]["screenshotShortcut"] = json!(true);
     state["config"]["showTray"] = json!(false);
     e.execute(json!({"cmd":"save_config","config":state["config"]}))
         .unwrap();
@@ -214,6 +216,13 @@ fn preferences_roundtrip_and_no_paid_gate() {
         restarted.execute(json!({"cmd":"state"})).unwrap()["config"]["networkSpeed"],
         true
     );
+    assert_eq!(
+        restarted.execute(json!({"cmd":"state"})).unwrap()["config"]["screenshotShortcut"],
+        true
+    );
+    let mut bad = state["config"].clone();
+    bad["screenshotShortcut"] = json!("yes");
+    assert!(e.execute(json!({"cmd":"save_config","config":bad})).is_err());
 }
 
 #[test]
