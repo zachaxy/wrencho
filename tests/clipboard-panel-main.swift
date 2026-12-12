@@ -72,7 +72,8 @@ func key(_ code: UInt16, _ characters: String, modifiers: NSEvent.ModifierFlags 
 
 check(!panel.window.isVisible && app.activationPolicy() == .prohibited && !store.settings.enabled,
       "panel tests stay hidden and recording remains disabled")
-check(table.numberOfRows == 23 && table.selectedRowIndexes.isEmpty, "initial records appear without implicitly checking one")
+check(table.numberOfRows == 23 && table.selectedRowIndexes == IndexSet(integer: 0),
+      "initial records appear with the newest record single-selected")
 check(hasSize(800, 600) && scroll.bounds.width > 700, "layout keeps the requested 800x600 window and full-width history")
 check(footerTouchesBottom(), "footer remains at the bottom at 800x600")
 let visibleRows = table.rows(in: table.visibleRect)
@@ -85,8 +86,10 @@ check(pasted.map { $0.id } == [pinned.id] && pastedPlain, "arrow navigation and 
 table.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
 key(36, "\r")
 check(pasted.map { $0.id } == [newest.id, pinned.id] && !pastedPlain, "batch paste follows displayed row order")
+check(table.selectedRowIndexes.count == 1, "completing a batch paste immediately consumes multi-selection")
+table.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
 panel.perform(NSSelectorFromString("clearSelection")); key(36, "\r")
-check(table.selectedRowIndexes.isEmpty && pasted.count == 1, "clearing checked rows retains a usable keyboard item")
+check(table.selectedRowIndexes.count == 1 && pasted.count == 1, "canceling multi-selection collapses back to a single selected item")
 
 selectTab("图像")
 check(table.numberOfRows == 1 && hasSize(800, 600), "image filtering cannot shrink the window")
@@ -282,8 +285,8 @@ func resetCopyBoard() {
 selectTab("全部"); searchFor("keyboard-copy"); editor = focusSearch()
 editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
 dispatchKey(125, "\u{F701}", modifiers: hardwareArrowFlags)
-check(panel.window.firstResponder === editor && editor.selectedRange().length == 0 && table.selectedRowIndexes.isEmpty,
-      "Down highlights a history row while the unselected search editor retains keyboard focus")
+check(panel.window.firstResponder === editor && editor.selectedRange().length == 0 && table.selectedRowIndexes == IndexSet(integer: 1),
+      "Down single-selects the next history row while the unselected search editor retains keyboard focus")
 resetCopyBoard(); dispatchKey(8, "c", modifiers: .command)
 check(board.string(forType: .string) == copyRich.text && board.data(forType: .rtf) != nil,
       "Cmd-C after Down copies the highlighted record with its rich-text payload")
@@ -327,7 +330,9 @@ table.selectRowIndexes(IndexSet([0, 1]), byExtendingSelection: false)
 resetCopyBoard(); dispatchKey(8, "c", modifiers: .command)
 check(board.string(forType: .string) == copyNewest.text + "\n" + copyRich.text,
       "Cmd-C preserves multi-row copying in displayed order")
-table.deselectAll(nil); editor = focusSearch()
+check(table.selectedRowIndexes.count == 1,
+      "Cmd-C immediately collapses multi-selection after copying")
+editor = focusSearch()
 editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
 for modifiers: NSEvent.ModifierFlags in [[.command, .option], [.command, .control], [.command, .shift, .option]] {
     resetCopyBoard(); dispatchKey(8, "c", modifiers: modifiers)
@@ -399,6 +404,89 @@ dispatchKey(0, "a")
 check(panel.window.firstResponder === editor && editor.hasMarkedText() && editor.markedRange() == markedBeforeTyping,
       "typing while the native editor is composing is not redirected or manually appended")
 editor.unmarkText(); panel.window.makeFirstResponder(nil)
+
+// Verify unified mouse selection, ⌘-Click-only multi-selection, Esc collapse,
+// and session reset so stale offscreen text selections can never override a new screenshot.
+func clickRow(_ row: Int, modifiers: NSEvent.ModifierFlags = [], clickCount: Int = 1) {
+    table.scrollRowToVisible(row)
+    settle()
+    let rect = table.rect(ofRow: row)
+    let pointInTable = NSPoint(x: rect.midX, y: rect.midY)
+    let locationInWindow = table.convert(pointInTable, to: nil)
+    let down = NSEvent.mouseEvent(with: .leftMouseDown, location: locationInWindow, modifierFlags: modifiers,
+                                  timestamp: 1, windowNumber: panel.window.windowNumber, context: nil,
+                                  eventNumber: 1, clickCount: clickCount, pressure: 1)!
+    let up = NSEvent.mouseEvent(with: .leftMouseUp, location: locationInWindow, modifierFlags: modifiers,
+                                timestamp: 1.01, windowNumber: panel.window.windowNumber, context: nil,
+                                eventNumber: 1, clickCount: clickCount, pressure: 0)!
+    NSApp.postEvent(up, atStart: true)
+    table.mouseDown(with: down)
+    settle()
+}
+
+selectTab("全部"); searchFor("")
+let staleArtifact = try store.addText("Artifact")
+let staleSecret = try store.addText("sk-fixture-secret-token")
+_ = try store.addText("Intermediate filler 1")
+_ = try store.addText("Intermediate filler 2")
+settle()
+
+clickRow(2)
+check(table.selectedRowIndexes == IndexSet(integer: 2), "plain single-click selects only the clicked row")
+clickRow(3)
+check(table.selectedRowIndexes == IndexSet(integer: 3), "subsequent plain single-click replaces selection instead of accumulating")
+clickRow(3)
+check(table.selectedRowIndexes == IndexSet(integer: 3), "slow second single-click keeps the row selected instead of unchecking it")
+clickRow(1, modifiers: .shift)
+check(table.selectedRowIndexes == IndexSet(integer: 1), "Shift-click does not range-select when only ⌘-click multi-select is enabled")
+
+clickRow(3, modifiers: .command)
+check(table.selectedRowIndexes == IndexSet([1, 3]), "⌘-click adds a second row to multi-selection")
+let multiBadges = [1, 3].compactMap { row -> String? in
+    let fields = descendants(table.view(atColumn: 0, row: row, makeIfNecessary: false)!)
+        .compactMap { $0 as? NSTextField }
+    return fields.first(where: { ["①", "②"].contains($0.stringValue) })?.stringValue
+}
+check(multiBadges == ["①", "②"], "multi-selected rows display ① and ② merge-order badges")
+
+// First Esc cancels multi-selection back to single selection.
+dispatchKey(53, "\u{1b}")
+check(table.selectedRowIndexes == IndexSet(integer: 3), "first Esc collapses multi-selection back to the current row")
+
+// Arrow navigation also collapses multi-selection immediately.
+clickRow(1, modifiers: .command)
+check(table.selectedRowIndexes == IndexSet([1, 3]), "⌘-click re-enters multi-selection")
+dispatchKey(126, "\u{F700}", modifiers: hardwareArrowFlags)
+check(table.selectedRowIndexes == IndexSet(integer: 0), "Up arrow collapses multi-selection to a single row")
+
+// Regression: previously selected text items pushed down by a newly captured screenshot
+// must never override selecting/pasting the new screenshot after closing or capturing.
+let artifactRow = (0..<table.numberOfRows).first {
+    descendants(table.view(atColumn: 0, row: $0, makeIfNecessary: true)!)
+        .compactMap { $0 as? NSTextField }.contains { $0.stringValue == staleArtifact.text }
+}!
+let secretRow = (0..<table.numberOfRows).first {
+    descendants(table.view(atColumn: 0, row: $0, makeIfNecessary: true)!)
+        .compactMap { $0 as? NSTextField }.contains { $0.stringValue == staleSecret.text }
+}!
+clickRow(secretRow)
+clickRow(artifactRow, modifiers: .command)
+check(table.selectedRowIndexes == IndexSet([secretRow, artifactRow]), "two older text entries are multi-selected")
+panel.hide()
+check(table.selectedRowIndexes.count == 1, "hiding the panel immediately collapses stale multi-selection")
+
+board.clearContents(); board.setData(png, forType: .png)
+let freshScreenshot = try store.importContent(from: board)!
+settle()
+check(table.selectedRowIndexes == IndexSet(integer: 0), "new screenshot capture at top becomes the single selected row")
+pasted = []
+dispatchKey(36, "\r")
+check(pasted.map(\.id) == [freshScreenshot.id], "Return pastes the fresh screenshot rather than stale offscreen text records")
+resetCopyBoard()
+dispatchKey(8, "c", modifiers: .command)
+check(board.data(forType: .png) != nil && board.string(forType: .string) == nil,
+      "Cmd-C writes the fresh screenshot PNG payload rather than merged stale text")
+
 check(!panel.window.isVisible && app.activationPolicy() == .prohibited && !store.settings.enabled,
-      "type-to-search checks remain isolated from visible windows and clipboard monitoring")
+      "type-to-search and unified selection checks remain isolated from visible windows and clipboard monitoring")
 print("Clipboard panel: \(checks) isolated UI checks passed")

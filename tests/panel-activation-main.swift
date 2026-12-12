@@ -154,6 +154,48 @@ lazyClipboard.stop()
 lazyTranslation.stop()
 check(!lazyClipboard.hasLoadedPanel && !lazyTranslation.hasLoadedPanel,
       "stopping coordinators does not instantiate never-opened panels")
+
+// Without Accessibility permission, paste prompts only once, then smoothly copies and dismisses.
+let fallbackDir = FileManager.default.temporaryDirectory.appendingPathComponent("rightclick-fallback-tests-" + UUID().uuidString)
+let fallbackStore = ClipboardStore(directory: fallbackDir, monitorPasteboard: board)
+let firstFallback = try fallbackStore.addText("First fallback item")
+let secondFallback = try fallbackStore.addText("Second fallback item")
+let fallbackCoordinator = ClipboardCoordinator(store: fallbackStore, pasteboard: board, isAccessibilityTrusted: { false })
+var accessibilityPrompts = [String]()
+fallbackCoordinator.onAccessibilityPrompt = { accessibilityPrompts.append($0) }
+fallbackCoordinator.panel.window.setFrameAutosaveName("")
+fallbackCoordinator.panel.window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+fallbackCoordinator.show()
+check(fallbackCoordinator.panel.window.isVisible, "fallback clipboard panel opens offscreen")
+fallbackCoordinator.paste([firstFallback], plainText: false)
+check(accessibilityPrompts.count == 1 &&
+      fallbackStore.settings.didPromptAccessibilityPaste == true &&
+      board.string(forType: .string) == firstFallback.text &&
+      !fallbackCoordinator.panel.window.isVisible,
+      "first unprivileged paste writes clipboard, prompts once, records state and dismisses panel")
+fallbackCoordinator.show()
+fallbackCoordinator.paste([secondFallback], plainText: false)
+check(accessibilityPrompts.count == 1 &&
+      board.string(forType: .string) == secondFallback.text &&
+      !fallbackCoordinator.panel.window.isVisible,
+      "subsequent unprivileged paste writes clipboard and dismisses immediately without re-prompting")
+
+// Re-opening a dismissed panel resets stale query and selection back to the newest record at row 0.
+if let fallbackTable = descendants(fallbackCoordinator.panel.window.contentView!).compactMap({ $0 as? NSTableView }).first,
+   let fallbackSearch = descendants(fallbackCoordinator.panel.window.contentView!).compactMap({ $0 as? NSSearchField }).first {
+    fallbackCoordinator.show()
+    fallbackSearch.stringValue = "First"
+    fallbackCoordinator.panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: fallbackSearch))
+    fallbackCoordinator.panel.hide()
+    fallbackCoordinator.show()
+    check(fallbackSearch.stringValue.isEmpty && fallbackTable.selectedRowIndexes == IndexSet(integer: 0),
+          "re-showing clipboard panel clears previous query and selects newest record at row 0")
+    fallbackCoordinator.panel.hide()
+} else {
+    check(false, "fallback clipboard panel exposes table and search field")
+}
+try? FileManager.default.removeItem(at: fallbackDir)
+
 translation.hide()
 clipboard.hide()
 board.releaseGlobally()

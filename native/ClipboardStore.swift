@@ -47,6 +47,7 @@ struct ClipboardSettings: Codable {
     var shortcuts: [String: ClipboardShortcut]? = nil
     var pasteAsPlainText: Bool? = nil
     var pausedUntil: Date? = nil
+    var didPromptAccessibilityPaste: Bool? = nil
 }
 
 private struct ClipboardState: Codable {

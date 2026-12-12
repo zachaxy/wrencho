@@ -3,15 +3,22 @@ import Carbon
 
 final class ClipboardCoordinator: NSObject {
     let store: ClipboardStore
-    init(store: ClipboardStore = ClipboardStore()) {
+    private let pasteboard: NSPasteboard
+    private let isAccessibilityTrusted: () -> Bool
+    var onAccessibilityPrompt: ((String) -> Void)?
+    init(store: ClipboardStore = ClipboardStore(),
+         pasteboard: NSPasteboard = .general,
+         isAccessibilityTrusted: @escaping () -> Bool = { AXIsProcessTrusted() }) {
         self.store = store
+        self.pasteboard = pasteboard
+        self.isAccessibilityTrusted = isAccessibilityTrusted
         super.init()
     }
     private var panelInstance: ClipboardPanelController?
     var hasLoadedPanel: Bool { panelInstance != nil }
     var panel: ClipboardPanelController {
         if let existing = panelInstance { return existing }
-        let created = ClipboardPanelController(store: store)
+        let created = ClipboardPanelController(store: store, copyPasteboard: pasteboard)
         created.onPaste = { [weak self] entries, plain in self?.paste(entries, plainText: plain) }
         created.onStartStack = { [weak self] in self?.toggleStack() }
         created.onPasteNext = { [weak self] in self?.pasteNext() }
@@ -55,7 +62,7 @@ final class ClipboardCoordinator: NSObject {
         store.onCapture = { [weak self] entry in
             guard let self = self, self.stack.active else { return }
             self.stack.append(entry.id)
-            self.capturedChange = NSPasteboard.general.changeCount
+            self.capturedChange = self.pasteboard.changeCount
             if !self.advancing { self.prepareNext() }
         }
         store.startMonitoring()
@@ -82,7 +89,7 @@ final class ClipboardCoordinator: NSObject {
         ["enabled": store.settings.enabled, "paused": store.settings.paused,
          "count": store.entries.count, "pinboards": store.pinboards.count,
          "stackActive": stack.active, "stackCount": stack.ids.count,
-         "accessibility": AXIsProcessTrusted(), "error": store.lastError ?? shortcutError ?? ""]
+         "accessibility": isAccessibilityTrusted(), "error": store.lastError ?? shortcutError ?? ""]
     }
 
     func togglePaused() {
@@ -98,7 +105,7 @@ final class ClipboardCoordinator: NSObject {
         guard store.settings.enabled && !store.settings.paused else {
             report("请先在剪贴板设置中开启记录并取消暂停，再开始顺序粘贴。"); return
         }
-        guard AXIsProcessTrusted() else {
+        guard isAccessibilityTrusted() else {
             requestAccessibility("顺序粘贴需要辅助功能权限，以检测其他应用中的 ⌘V。授权后再次开始即可。"); return
         }
         let context = Unmanaged.passUnretained(self).toOpaque()
@@ -143,12 +150,12 @@ final class ClipboardCoordinator: NSObject {
         panelInstance?.setStackStatus(active: stack.active, count: stack.ids.count)
         guard let id = stack.ids.first else { preparedChange = nil; return }
         guard canWriteStack() else { return }
-        do { try store.write(id: id, plainText: store.settings.pasteAsPlainText ?? false); preparedChange = NSPasteboard.general.changeCount }
+        do { try store.write(id: id, to: pasteboard, plainText: store.settings.pasteAsPlainText ?? false); preparedChange = pasteboard.changeCount }
         catch { stopStack(); report(error.localizedDescription) }
     }
 
     private func canWriteStack() -> Bool {
-        let current = NSPasteboard.general.changeCount
+        let current = pasteboard.changeCount
         guard preparedChange == current || capturedChange == current else {
             stopStack(); return false
         }
@@ -175,7 +182,7 @@ final class ClipboardCoordinator: NSObject {
               let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
               store.settings.enabled, !store.settings.paused else { return Unmanaged.passUnretained(event) }
         // Never replace a newer clipboard that the collector has not inspected yet.
-        guard preparedChange == NSPasteboard.general.changeCount else {
+        guard preparedChange == pasteboard.changeCount else {
             DispatchQueue.main.async { [weak self] in self?.stopStack() }
             return Unmanaged.passUnretained(event)
         }
@@ -205,13 +212,13 @@ final class ClipboardCoordinator: NSObject {
             guard let self = self else { return }
             guard generation == self.stackGeneration else { return }
             self.advancing = false
-            guard self.stack.active, AXIsProcessTrusted(), self.stack.ids.first == id else { self.stopStack(); return }
+            guard self.stack.active, self.isAccessibilityTrusted(), self.stack.ids.first == id else { self.stopStack(); return }
             self.stack.consume()
             self.panelInstance?.setStackStatus(active: self.stack.active, count: self.stack.ids.count)
             // A copy during paste belongs to the user. Let the collector capture it before preparing another item.
-            if NSPasteboard.general.changeCount != change {
+            if self.pasteboard.changeCount != change {
                 self.pendingPastes = []
-                if self.capturedChange == NSPasteboard.general.changeCount { self.prepareNext(); return }
+                if self.capturedChange == self.pasteboard.changeCount { self.prepareNext(); return }
                 self.panelInstance?.setStackStatus(active: self.stack.active, count: self.stack.ids.count)
                 return
             }
@@ -235,32 +242,58 @@ final class ClipboardCoordinator: NSObject {
 
     func paste(_ entries: [ClipboardEntry], plainText: Bool, fromStack: Bool = false) {
         guard !entries.isEmpty else { return }
-        do { try store.write(ids: entries.map(\.id), plainText: plainText) }
+        do { try store.write(ids: entries.map(\.id), to: pasteboard, plainText: plainText) }
         catch { if fromStack { stopStack() }; report(error.localizedDescription); return }
-        if fromStack { preparedChange = NSPasteboard.general.changeCount; advancing = true }
+        if fromStack { preparedChange = pasteboard.changeCount; advancing = true }
         else { stopStack() }
-        guard AXIsProcessTrusted() else {
+        guard isAccessibilityTrusted() else {
             advancing = false
-            requestAccessibility("内容已复制。可回到目标应用按 ⌘V；若要直接粘贴，请在系统设置中授予「趁手」辅助功能权限。"); return
+            if fromStack {
+                stopStack()
+                requestAccessibility("顺序粘贴需要辅助功能权限。内容已复制，可回到目标应用按 ⌘V。")
+                return
+            }
+            if store.settings.didPromptAccessibilityPaste != true {
+                var updated = store.settings
+                updated.didPromptAccessibilityPaste = true
+                try? store.updateSettings(updated)
+                requestAccessibility("内容已复制到剪贴板。若要双击或按回车时自动粘贴，请在系统设置中授予「趁手」辅助功能权限；未授权时之后将自动复制并收起面板，直接按 ⌘V 即可。",
+                                     dismissAfterClose: true)
+                return
+            }
+            fallbackCopyComplete()
+            return
         }
         guard let app = target, !app.isTerminated, app.processIdentifier != getpid() else {
             advancing = false
-            report("内容已复制。请切换到目标应用后按 ⌘V。"); return
+            fallbackCopyComplete()
+            return
         }
         panelInstance?.hide()
         app.activate(options: [])
-        deliverPaste(to: app, fromStack: fromStack, change: NSPasteboard.general.changeCount, generation: stackGeneration, id: entries[0].id, attempts: 20)
+        deliverPaste(to: app, fromStack: fromStack, change: pasteboard.changeCount, generation: stackGeneration, id: entries[0].id, attempts: 20)
+    }
+
+    private func fallbackCopyComplete() {
+        if panelInstance?.isPinnedOpen == true {
+            panelInstance?.notifyStatus("已复制到剪贴板，可在目标应用按 ⌘V")
+        } else {
+            panelInstance?.hide()
+        }
+        if let app = target, !app.isTerminated, app.processIdentifier != getpid() {
+            app.activate(options: [])
+        }
     }
 
     private func deliverPaste(to app: NSRunningApplication, fromStack: Bool, change: Int, generation: Int, id: String, attempts: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self = self else { return }
             if fromStack && generation != self.stackGeneration { return }
-            guard AXIsProcessTrusted() else { self.advancing = false; self.pendingPastes = []; return }
+            guard self.isAccessibilityTrusted() else { self.advancing = false; self.pendingPastes = []; return }
             // A tool may have taken keyboard focus after the shortcut was queued.
             // Its owning application can still appear inactive to NSWorkspace.
             guard NSApp.keyWindow?.isKeyWindow != true else { self.advancing = false; self.pendingPastes = []; return }
-            guard NSPasteboard.general.changeCount == change else {
+            guard self.pasteboard.changeCount == change else {
                 self.advancing = false; self.pendingPastes = []
                 self.report("剪贴板内容在等待期间发生变化，本次自动粘贴已取消。"); return
             }
@@ -288,14 +321,21 @@ final class ClipboardCoordinator: NSObject {
         }
     }
 
-    private func requestAccessibility(_ message: String) {
+    private func requestAccessibility(_ message: String, dismissAfterClose: Bool = false) {
+        if let hook = onAccessibilityPrompt {
+            hook(message)
+            if dismissAfterClose { fallbackCopyComplete() }
+            return
+        }
         guard panel.window.attachedSheet == nil else { return }
         let alert = NSAlert(); alert.messageText = "粘贴到其他应用"; alert.informativeText = message
         alert.addButton(withTitle: "知道了"); alert.addButton(withTitle: "打开系统设置")
         panel.show()
-        alert.beginSheetModal(for: panel.window) { response in
+        alert.beginSheetModal(for: panel.window) { [weak self] response in
             if response == .alertSecondButtonReturn {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+            } else if dismissAfterClose {
+                self?.fallbackCopyComplete()
             }
         }
     }

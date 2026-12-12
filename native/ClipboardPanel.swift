@@ -34,22 +34,43 @@ private final class ClipboardQuickLookWindow: ToolPanel {
 
 private final class ClipboardTableView: NSTableView {
     var command: ((NSEvent) -> Bool)?
-    var didPointAtRow: ((Int) -> Void)?
+    var didInteractWithRow: ((Int, Bool, IndexSet) -> Void)?
+    var didBeginDrag = false
     override func keyDown(with event: NSEvent) {
         if command?(event) == true { return }
         super.keyDown(with: event)
     }
     override func mouseDown(with event: NSEvent) {
         let index = row(at: convert(event.locationInWindow, from: nil))
-        if index >= 0 { didPointAtRow?(index) }
-        // Each click checks/unchecks a record, while AppKit still handles dragging.
-        if event.clickCount == 1, !event.modifierFlags.contains(.shift),
-           let checkingEvent = NSEvent.mouseEvent(with: event.type, location: event.locationInWindow,
-                modifierFlags: event.modifierFlags.union(.command), timestamp: event.timestamp,
-                windowNumber: event.windowNumber, context: nil, eventNumber: event.eventNumber,
-                clickCount: event.clickCount, pressure: event.pressure) {
-            super.mouseDown(with: checkingEvent)
-        } else { super.mouseDown(with: event) }
+        guard index >= 0 else { super.mouseDown(with: event); return }
+        let previousSelection = selectedRowIndexes
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let isCommandToggle = flags.contains(.command) && event.clickCount == 1
+        // Plain click always single-selects; multi-select is explicitly ⌘+Click only.
+        let forwarded: NSEvent
+        if !isCommandToggle && flags.contains(.shift),
+           let stripped = NSEvent.mouseEvent(
+               with: event.type, location: event.locationInWindow,
+               modifierFlags: event.modifierFlags.subtracting(.shift),
+               timestamp: event.timestamp, windowNumber: event.windowNumber,
+               context: nil, eventNumber: event.eventNumber,
+               clickCount: event.clickCount, pressure: event.pressure) {
+            forwarded = stripped
+        } else {
+            forwarded = event
+        }
+        didBeginDrag = false
+        super.mouseDown(with: forwarded)
+        if !didBeginDrag {
+            didInteractWithRow?(index, isCommandToggle, previousSelection)
+        }
+    }
+}
+
+private final class ClipboardTableRowView: NSTableRowView {
+    override var isEmphasized: Bool {
+        get { window?.isKeyWindow ?? true }
+        set { }
     }
 }
 
@@ -61,6 +82,10 @@ private final class ClipboardRowView: NSTableCellView {
     let thumbnail = NSImageView()
     let cursor = NSView()
     var hasThumbnail = false
+    var isMultiOrderBadge = false { didSet { applyColors() } }
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyColors() }
+    }
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         heading.font = .systemFont(ofSize: 13)
@@ -76,15 +101,32 @@ private final class ClipboardRowView: NSTableCellView {
         cursor.layer?.cornerRadius = 1.5
         for view in [heading, detail, count, ordinal, thumbnail, cursor] { addSubview(view) }
         textField = heading
+        applyColors()
+    }
+    private func applyColors() {
+        if backgroundStyle == .emphasized {
+            heading.textColor = .alternateSelectedControlTextColor
+            let secondary = NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.84)
+            detail.textColor = secondary
+            count.textColor = secondary
+            ordinal.textColor = .alternateSelectedControlTextColor
+            cursor.layer?.backgroundColor = NSColor.alternateSelectedControlTextColor.cgColor
+        } else {
+            heading.textColor = .labelColor
+            detail.textColor = .secondaryLabelColor
+            count.textColor = .secondaryLabelColor
+            ordinal.textColor = isMultiOrderBadge ? .controlAccentColor : .secondaryLabelColor
+            cursor.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        }
     }
     override func layout() {
         super.layout()
         let width = bounds.width, height = bounds.height
         heading.frame = NSRect(x: 16, y: 29, width: max(0, width - 58), height: max(0, height - 37))
         thumbnail.frame = NSRect(x: 16, y: 30, width: max(0, width - 58), height: max(0, height - 40))
-        detail.frame = NSRect(x: 16, y: 8, width: max(0, width - 190), height: 15)
-        count.frame = NSRect(x: max(16, width - 182), y: 8, width: 130, height: 15)
-        ordinal.frame = NSRect(x: max(16, width - 39), y: 8, width: 25, height: 15)
+        detail.frame = NSRect(x: 16, y: 8, width: max(0, width - 198), height: 15)
+        count.frame = NSRect(x: max(16, width - 190), y: 8, width: 136, height: 15)
+        ordinal.frame = NSRect(x: max(16, width - 48), y: 8, width: 34, height: 15)
         cursor.frame = NSRect(x: 3, y: 10, width: 3, height: max(0, height - 20))
         heading.isHidden = hasThumbnail; thumbnail.isHidden = !hasThumbnail
     }
@@ -222,6 +264,9 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
     private var filterPopover: NSPopover?
     private var menuDepth = 0
     private var pinnedOpen = false
+    var isPinnedOpen: Bool { pinnedOpen }
+    private var newestKnownEntryID: String?
+    private var resetSelectionOnNextRefresh = false
     private var actionButtons: [NSButton] = []
     private var rows: [ClipboardEntry] = []
     private var sourceIDs: [String?] = [nil]
@@ -272,11 +317,29 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
     }
 
     func show() {
-        refresh(); window.makeKeyAndOrderFront(nil)
+        if !window.isVisible {
+            window.endEditing(for: nil)
+            if !search.stringValue.isEmpty { search.stringValue = "" }
+            statusNote = nil
+            currentRow = 0
+            resetSelectionOnNextRefresh = true
+            table.deselectAll(nil)
+        }
+        refresh()
+        if !rows.isEmpty { table.scrollRowToVisible(currentRow) }
+        window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(search)
     }
     func toggle() { window.isVisible && window.isKeyWindow ? hide() : show() }
-    func hide() { filterPopover?.close(); closePreview(); window.orderOut(nil) }
+    func hide() {
+        filterPopover?.close()
+        closePreview()
+        statusNote = nil
+        if table.selectedRowIndexes.count > 1 {
+            selectSingleRow(currentRow, scroll: false)
+        }
+        window.orderOut(nil)
+    }
     func setStackStatus(active: Bool, count: Int) {
         stackStatus = active ? "队列已开启 · 剩余 \(count) 条" : nil
         statusNote = nil; refresh()
@@ -360,7 +423,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         let spacer = NSView(); spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         selectionCount.target = self; selectionCount.action = #selector(clearSelection)
         selectionCount.isBordered = false; selectionCount.font = .systemFont(ofSize: 11)
-        selectionCount.contentTintColor = .controlAccentColor; selectionCount.toolTip = "点击取消全部勾选"
+        selectionCount.contentTintColor = .controlAccentColor; selectionCount.toolTip = "点击退回单选（Esc）"
         filtersButton.image = NSImage(systemSymbolName: "line.3.horizontal.decrease.circle", accessibilityDescription: nil)
         filtersButton.imagePosition = .imageLeading; filtersButton.title = "筛选"; filtersButton.isBordered = false
         filtersButton.font = .systemFont(ofSize: 11); filtersButton.target = self; filtersButton.action = #selector(showFilters)
@@ -383,10 +446,12 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.target = self; table.doubleAction = #selector(pasteClicked)
         table.command = { [weak self] in self?.handleKey($0) ?? false }
-        table.didPointAtRow = { [weak self] row in self?.moveCursor(to: row) }
+        table.didInteractWithRow = { [weak self] row, isCommandToggle, previousSelection in
+            self?.handleMouseRowSelection(row: row, isCommandToggle: isCommandToggle, previousSelection: previousSelection)
+        }
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
         table.registerForDraggedTypes([.string, .rtf, .rtfd, .html, .png, .tiff, .fileURL, .URL])
-        table.setAccessibilityLabel("剪贴板记录：单击勾选，双击粘贴")
+        table.setAccessibilityLabel("剪贴板记录：单击选择，双击粘贴，按住 ⌘ 单击多选")
         table.menu = makeActionsMenu()
         let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true; scroll.borderType = .noBorder
@@ -451,7 +516,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         activeTab = sender.tag; kind.selectItem(at: 0); boards.selectItem(at: 0)
         currentRow = 0; table.deselectAll(nil); statusNote = nil; refresh()
     }
-    @objc private func clearSelection() { table.deselectAll(nil); updatePreview() }
+    @objc private func clearSelection() { selectSingleRow(currentRow, scroll: false) }
     @objc private func showMore(_ sender: NSButton) { makeActionsMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY), in: sender) }
     @objc private func togglePinnedOpen(_ sender: NSButton) {
         pinnedOpen.toggle(); sender.contentTintColor = pinnedOpen ? .controlAccentColor : .secondaryLabelColor
@@ -479,8 +544,14 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
 
     func refresh() {
         guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
-        let selectedIDs = table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].id : nil }
-        let currentID = rows.indices.contains(currentRow) ? rows[currentRow].id : nil
+        let topEntryID = store.entries.first?.id
+        let didCaptureNewTopEntry = topEntryID != nil && topEntryID != newestKnownEntryID
+        newestKnownEntryID = topEntryID
+        let forceResetToTop = resetSelectionOnNextRefresh
+        resetSelectionOnNextRefresh = false
+        let preservePreviousSelection = !forceResetToTop && !(didCaptureNewTopEntry && !window.isKeyWindow && table.selectedRowIndexes.count <= 1 && search.stringValue.isEmpty && selectedBoardID == nil)
+        let selectedIDs = preservePreviousSelection ? table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].id : nil } : []
+        let currentID = preservePreviousSelection && rows.indices.contains(currentRow) ? rows[currentRow].id : nil
         let selectedBoard = selectedBoardID
         let selectedSource = selectedSourceID
         boards.removeAllItems(); boards.addItem(withTitle: "剪贴板历史")
@@ -501,17 +572,23 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         else if activeTab == 2 { rows = rows.filter { $0.kind == "image" } }
         else if activeTab == 3 { rows = rows.filter { $0.kind == "files" } }
         else if activeTab == 4 { rows = rows.filter { !$0.pinboardIDs.isEmpty } }
-        currentRow = currentID.flatMap { id in rows.firstIndex { $0.id == id } } ?? min(currentRow, max(0, rows.count - 1))
+        if !preservePreviousSelection {
+            currentRow = 0
+        } else {
+            currentRow = currentID.flatMap { id in rows.firstIndex { $0.id == id } } ?? min(currentRow, max(0, rows.count - 1))
+        }
         table.reloadData()
-        let indices = IndexSet(rows.enumerated().compactMap { selectedIDs.contains($0.element.id) ? $0.offset : nil })
+        var indices = IndexSet(rows.enumerated().compactMap { selectedIDs.contains($0.element.id) ? $0.offset : nil })
+        if indices.isEmpty, rows.indices.contains(currentRow) {
+            indices = IndexSet(integer: currentRow)
+        }
+        if !indices.isEmpty, !indices.contains(currentRow) {
+            currentRow = indices.first ?? 0
+        }
         table.selectRowIndexes(indices, byExtendingSelection: false)
         enabled.state = store.settings.enabled ? .on : .off
         pause.title = store.settings.paused ? "继续" : "暂停"; pause.isEnabled = store.settings.enabled
         window.sharingType = store.settings.hideInScreenCapture ? .none : .readOnly
-        let shortcut = (store.settings.shortcuts ?? ClipboardShortcutEditor.defaults)["panel"]?.label ?? "未设置快捷键"
-        let state = !store.settings.enabled ? "未开启记录" : store.settings.paused ? "已暂停" : "正在记录"
-        status.stringValue = store.lastError ?? shortcutWarning ?? statusNote ?? stackStatus ?? "\(state) · \(rows.count) 条    ←→ 分类 · ↑↓ 选择 · ↩ 粘贴 · \(shortcut) 唤出"
-        status.toolTip = status.stringValue + "；⌘C 复制当前条目，选中搜索文字时复制文字；搜索框为空或列表获得焦点时，←→ 切换分类；⌘1–9 快速粘贴；⇧↩ 纯文本；单击勾选，双击粘贴"
         let favorites = store.entries.filter { !$0.pinboardIDs.isEmpty }.count
         for (index, tab) in tabs.enumerated() {
             tab.state = activeTab == index ? .on : .off
@@ -538,8 +615,25 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         }
     }
     private var selected: [ClipboardEntry] {
-        let checked = table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0] : nil }
-        return checked.isEmpty && rows.indices.contains(currentRow) ? [rows[currentRow]] : checked
+        let items = table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0] : nil }
+        return items.isEmpty && rows.indices.contains(currentRow) ? [rows[currentRow]] : items
+    }
+    private static let circledNumbers = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
+                                         "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳"]
+    private func badgeForRow(_ row: Int, selectedRows: [Int]) -> (label: String, isMultiOrder: Bool, multiOrder: Int?) {
+        if selectedRows.count > 1, let position = selectedRows.firstIndex(of: row) {
+            let order = position + 1
+            let symbol = order <= Self.circledNumbers.count ? Self.circledNumbers[order - 1] : "#\(order)"
+            return (symbol, true, order)
+        }
+        if row < 9 { return ("⌘\(row + 1)", false, nil) }
+        return selectedRows.count > 1 ? ("", false, nil) : ("\(row + 1)", false, nil)
+    }
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let id = NSUserInterfaceItemIdentifier("clipboard-table-row")
+        let rowView = tableView.makeView(withIdentifier: id, owner: self) as? ClipboardTableRowView ?? ClipboardTableRowView()
+        rowView.identifier = id
+        return rowView
     }
     private func typeName(_ kind: String) -> String { ["text": "文字", "link": "链接", "image": "图片", "files": "文件", "color": "颜色"][kind] ?? "内容" }
     private func symbolName(_ kind: String) -> String { ["text": "text.alignleft", "link": "link", "image": "photo", "files": "doc.on.doc", "color": "paintpalette"][kind] ?? "doc" }
@@ -592,12 +686,16 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
             cell.hasThumbnail = false
             cell.count.stringValue = "\(entry.text.count) 字符"
         }
+        let selectedRows = Array(table.selectedRowIndexes)
+        let badge = badgeForRow(row, selectedRows: selectedRows)
         cell.heading.stringValue = text.isEmpty ? typeName(entry.kind) : text
         cell.detail.stringValue = (entry.pinboardIDs.isEmpty ? "" : "★  ") + relativeTime(entry.updatedAt) + (entry.sourceApp.isEmpty ? "" : " · " + entry.sourceApp)
-        cell.ordinal.stringValue = table.selectedRowIndexes.contains(row) ? "✓" : "\(row + 1)"
-        cell.cursor.isHidden = row != currentRow
+        cell.ordinal.stringValue = badge.label
+        cell.isMultiOrderBadge = badge.isMultiOrder
+        cell.cursor.isHidden = !table.selectedRowIndexes.contains(row)
         cell.toolTip = entry.title + "\n" + typeName(entry.kind) + " · " + dateFormatter.string(from: entry.updatedAt)
-        cell.setAccessibilityLabel((table.selectedRowIndexes.contains(row) ? "已勾选，" : "") + "第 \(row + 1) 条，" + String(text.prefix(160)))
+        let prefix = badge.multiOrder.map { "已选第 \($0) 项，" } ?? (table.selectedRowIndexes.contains(row) ? "已选中，" : "")
+        cell.setAccessibilityLabel(prefix + "第 \(row + 1) 条，" + String(text.prefix(160)))
         cell.needsLayout = true
         return cell
     }
@@ -625,38 +723,93 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
             }
         }
     }
-    func tableViewSelectionDidChange(_ notification: Notification) { if !refreshing { updatePreview() } }
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !refreshing else { return }
+        if !table.selectedRowIndexes.isEmpty, !table.selectedRowIndexes.contains(currentRow) {
+            currentRow = table.selectedRowIndexes.first ?? 0
+        }
+        updatePreview()
+    }
     func controlTextDidChange(_ obj: Notification) { currentRow = 0; table.deselectAll(nil); statusNote = nil; refresh() }
     @objc private func filterChanged() { currentRow = 0; table.deselectAll(nil); statusNote = nil; refresh() }
-    private func updatePreview() {
+    private func updateStatusLine() {
+        let shortcut = (store.settings.shortcuts ?? ClipboardShortcutEditor.defaults)["panel"]?.label ?? "未设置快捷键"
+        let state = !store.settings.enabled ? "未开启记录" : store.settings.paused ? "已暂停" : "正在记录"
         let count = table.selectedRowIndexes.count
-        selectionCount.title = "\(count) 项 · 取消勾选"
-        selectionCount.isHidden = count == 0
-        selectionCount.setAccessibilityLabel("已勾选 \(count) 条，点击取消全部勾选")
+        let defaultStatus = count > 1
+            ? "已选 \(count) 条 · ↩ 合并粘贴 · ⌘C 合并复制 · Esc 取消多选"
+            : "\(state) · \(rows.count) 条    ←→ 分类 · ↑↓ 选择 · ↩ 粘贴 · ⌘单击 多选 · \(shortcut) 唤出"
+        status.stringValue = store.lastError ?? shortcutWarning ?? statusNote ?? stackStatus ?? defaultStatus
+        status.toolTip = status.stringValue + "；⌘C 复制选中条目，选中搜索文字时复制文字；搜索框为空或列表获得焦点时，←→ 切换分类；⌘1–9 快速粘贴；⇧↩ 纯文本；单击单选，⌘单击多选，双击粘贴"
+    }
+    private func updatePreview() {
+        let selectedRows = Array(table.selectedRowIndexes)
+        let count = selectedRows.count
+        let isMulti = count > 1
+        selectionCount.title = "已选 \(count) 条 · 取消多选"
+        selectionCount.isHidden = !isMulti
+        selectionCount.setAccessibilityLabel("已多选 \(count) 条，点击退回单选")
         for button in actionButtons { button.isEnabled = !selected.isEmpty }
         for row in 0..<table.numberOfRows {
             guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? ClipboardRowView else { continue }
-            cell.cursor.isHidden = row != currentRow
-            cell.ordinal.stringValue = table.selectedRowIndexes.contains(row) ? "✓" : "\(row + 1)"
+            let badge = badgeForRow(row, selectedRows: selectedRows)
+            cell.cursor.isHidden = !table.selectedRowIndexes.contains(row)
+            cell.ordinal.stringValue = badge.label
+            cell.isMultiOrderBadge = badge.isMultiOrder
+            if rows.indices.contains(row) {
+                let entry = rows[row]
+                let text = entry.text.isEmpty ? entry.title : entry.text
+                let prefix = badge.multiOrder.map { "已选第 \($0) 项，" } ?? (table.selectedRowIndexes.contains(row) ? "已选中，" : "")
+                cell.setAccessibilityLabel(prefix + "第 \(row + 1) 条，" + String(text.prefix(160)))
+            }
         }
+        updateStatusLine()
     }
-    private func moveCursor(to index: Int) {
-        guard rows.indices.contains(index) else { return }
-        currentRow = index; table.scrollRowToVisible(index); updatePreview()
+    private func selectSingleRow(_ index: Int, scroll: Bool = true) {
+        guard !rows.isEmpty else {
+            currentRow = 0
+            table.deselectAll(nil)
+            updatePreview()
+            return
+        }
+        let clamped = min(max(index, 0), rows.count - 1)
+        currentRow = clamped
+        table.selectRowIndexes(IndexSet(integer: clamped), byExtendingSelection: false)
+        if scroll { table.scrollRowToVisible(clamped) }
+        updatePreview()
+    }
+    private func handleMouseRowSelection(row: Int, isCommandToggle: Bool, previousSelection: IndexSet) {
+        guard rows.indices.contains(row) else { return }
+        if isCommandToggle {
+            var next = previousSelection.filteredIndexSet { rows.indices.contains($0) }
+            if next.contains(row) {
+                if next.count > 1 { next.remove(row) }
+            } else {
+                next.insert(row)
+            }
+            if next.isEmpty { next.insert(row) }
+            table.selectRowIndexes(next, byExtendingSelection: false)
+            currentRow = next.contains(row) ? row : (next.first ?? 0)
+            updatePreview()
+        } else {
+            selectSingleRow(row, scroll: false)
+        }
     }
     @objc private func pasteClicked() {
         guard rows.indices.contains(table.clickedRow) else { return }
-        currentRow = table.clickedRow; table.deselectAll(nil); pasteSelected()
+        selectSingleRow(table.clickedRow, scroll: false)
+        pasteSelected()
     }
     func tableView(_ tableView: NSTableView, writeRowsWith rowIndexes: IndexSet, to pasteboard: NSPasteboard) -> Bool {
         let ids = rowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].id : nil }
         guard !ids.isEmpty else { return false }
+        table.didBeginDrag = true
         do { try store.write(ids: ids, to: pasteboard); return true }
         catch { note("无法拖出：\(error.localizedDescription)"); return false }
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === table.menu, table.clickedRow >= 0, !table.selectedRowIndexes.contains(table.clickedRow) {
-            table.selectRowIndexes(IndexSet(integer: table.clickedRow), byExtendingSelection: false)
+            selectSingleRow(table.clickedRow, scroll: false)
         }
     }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -700,19 +853,26 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
             return true
         }
         if modifiers.contains(.command), let value = Int(event.charactersIgnoringModifiers ?? ""), (1...9).contains(value), rows.indices.contains(value - 1) {
-            table.deselectAll(nil); moveCursor(to: value - 1)
+            selectSingleRow(value - 1)
             paste(plain: modifiers.contains(.shift) || store.settings.pasteAsPlainText == true); return true
         }
-        if event.keyCode == 53 { hide(); return true }
+        if event.keyCode == 53 {
+            if table.selectedRowIndexes.count > 1 {
+                selectSingleRow(currentRow, scroll: false)
+            } else {
+                hide()
+            }
+            return true
+        }
         if event.keyCode == 49, modifiers.isEmpty, window.firstResponder === table { showPreview(); return true }
         if event.keyCode == 36 && !modifiers.contains(.command) { paste(plain: modifiers.contains(.shift) || store.settings.pasteAsPlainText == true); return true }
         if (event.keyCode == 125 || event.keyCode == 126), !modifiers.contains(.command), !rows.isEmpty {
-            // Arrow navigation targets a history item while keeping the query
-            // editable. An earlier text selection must not capture its copy.
+            // Arrow navigation targets a single history item while keeping the query
+            // editable, collapsing any prior multi-selection immediately.
             if let editor = search.currentEditor() as? NSTextView, window.firstResponder === editor {
                 editor.setSelectedRange(NSRange(location: NSMaxRange(editor.selectedRange()), length: 0))
             }
-            moveCursor(to: min(max(currentRow + (event.keyCode == 125 ? 1 : -1), 0), rows.count - 1))
+            selectSingleRow(min(max(currentRow + (event.keyCode == 125 ? 1 : -1), 0), rows.count - 1))
             return true
         }
         let shortcutModifiers = modifiers.intersection([.command, .shift, .option, .control])
@@ -746,14 +906,19 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         let alert = NSAlert(); alert.messageText = "操作未完成"; alert.informativeText = message
         alert.beginSheetModal(for: window)
     }
+    func notifyStatus(_ message: String) { note(message) }
     private func note(_ message: String) { statusNote = message; status.stringValue = message }
     @objc private func copySelected() { copy(plain: false) }
     @objc private func copyPlain() { copy(plain: true) }
     private func copy(plain: Bool) {
         guard !selected.isEmpty else { NSSound.beep(); return }
+        let ids = selected.map { $0.id }
         do {
-            try store.write(ids: selected.map { $0.id }, to: copyPasteboard, plainText: plain)
+            try store.write(ids: ids, to: copyPasteboard, plainText: plain)
             if pinnedOpen {
+                if table.selectedRowIndexes.count > 1 {
+                    selectSingleRow(currentRow, scroll: false)
+                }
                 note(plain ? "已复制为纯文本，可在目标应用按 ⌘V" : "已复制，可在目标应用按 ⌘V")
             } else {
                 hide()
@@ -763,7 +928,22 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
     @objc private func pasteSelected() { paste(plain: store.settings.pasteAsPlainText == true) }
     private func paste(plain: Bool) {
         guard !selected.isEmpty else { NSSound.beep(); return }
-        if let callback = onPaste { callback(selected, plain) } else { copy(plain: plain) }
+        let items = selected
+        if table.selectedRowIndexes.count > 1 {
+            selectSingleRow(currentRow, scroll: false)
+        }
+        if let callback = onPaste {
+            callback(items, plain)
+        } else {
+            do {
+                try store.write(ids: items.map { $0.id }, to: copyPasteboard, plainText: plain)
+                if pinnedOpen {
+                    note(plain ? "已复制为纯文本，可在目标应用按 ⌘V" : "已复制，可在目标应用按 ⌘V")
+                } else {
+                    hide()
+                }
+            } catch { presentError(error.localizedDescription) }
+        }
     }
     @objc private func startStack() { onStartStack?() }
     @objc private func pasteNext() { onPasteNext?() }
@@ -984,7 +1164,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         guard let id = selected.first?.id else { return }
         activeTab = 0; search.stringValue = ""; kind.selectItem(at: 0); source.selectItem(at: 0); date.selectItem(at: 0); boards.selectItem(at: 0)
         refresh()
-        if let index = rows.firstIndex(where: { $0.id == id }) { table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false); table.scrollRowToVisible(index) }
+        if let index = rows.firstIndex(where: { $0.id == id }) { selectSingleRow(index) }
     }
     @objc private func newText() { editText(nil) }
     @objc private func editSelected() { guard selected.count == 1 else { note("请只选择一条记录进行编辑。"); return }; editText(selected[0]) }
