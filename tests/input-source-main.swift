@@ -143,4 +143,140 @@ let before = attempts
 settle()
 check(source == "ZH" && attempts == before, "a delayed retry cannot change the next application's keyboard")
 coordinator.stop()
+
+// Semantic Pinyin/English modes & real WeType CJKV activation model:
+// - Selecting "ABC" starts a deactivate grace period (clearing imeControllerActive after deactivateDelay),
+//   but "ABC" itself NEVER resets imeInternalEnglish (mirrors WeType's kSysEngInputSourceID check).
+// - Only selecting a non-ABC layout ("US") AFTER imeControllerActive == false resets imeInternalEnglish = false,
+//   and cleanupResetSource must always disable temporary "US".
+try? FileManager.default.removeItem(at: history)
+var imeInternalEnglish = true
+var imeControllerActive = true
+var usTemporarilyEnabled = false
+installed = ["ABC", "WETYPE"]
+attempts.removeAll()
+front = "antigravity"
+source = "WETYPE" // Already on WeType, stuck in internal Shift-English mode!
+
+func bounceRuntime() -> InputSourceCoordinator {
+    InputSourceCoordinator(
+        historyURL: history,
+        frontmostBundleID: { front },
+        currentSource: { source },
+        selectSource: { target in
+            attempts.append(target)
+            guard installed.contains(target) else { return false }
+            let previous = source
+            source = target
+            if target == "WETYPE" {
+                imeControllerActive = true
+            } else if previous == "WETYPE" {
+                // Mirrors WeType's 100ms deactivateServer defer clearing G.currentInputController
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                    if source != "WETYPE" { imeControllerActive = false }
+                }
+            }
+            // Note: switching to "ABC" intentionally does NOT clear imeInternalEnglish!
+            if target != "WETYPE" && target != "ABC" && !imeControllerActive {
+                imeInternalEnglish = false
+            }
+            return true
+        },
+        resolveSource: { target in
+            if target == InputSourceMode.english { return "ABC" }
+            if target == InputSourceMode.pinyin { return "WETYPE" }
+            return target
+        },
+        asciiLayoutSource: { "ABC" },
+        requiresASCIIBounce: { $0 == "WETYPE" },
+        selectResetSource: {
+            usTemporarilyEnabled = true
+            installed.insert("US")
+            attempts.append("US")
+            source = "US"
+            if !imeControllerActive {
+                imeInternalEnglish = false
+            }
+            return "US"
+        },
+        cleanupResetSource: {
+            if source == "US" { source = "ABC" }
+            installed.remove("US")
+            usTemporarilyEnabled = false
+        },
+        deactivateDelay: 0.035,
+        bounceDelay: 0.02,
+        confirmDelay: 0.02
+    )
+}
+
+coordinator = bounceRuntime()
+settings = InputSourceSettings(rules: [
+    "chatgpt": rule("chatgpt", InputSourceMode.pinyin, remember: true),
+    "iterm": rule("iterm", InputSourceMode.english)
+])
+coordinator.update(settings: settings)
+coordinator.start()
+
+// Case 1: Antigravity (WeType + Shift-English) -> ChatGPT (Pinyin).
+front = "chatgpt"
+coordinator.applicationActivated()
+check(source == "ABC" && imeInternalEnglish, "stage 1 deactivates WeType to ABC while waiting for controller teardown")
+coordinator.recordSelectedSource() // Intermediate TIS notifications must NOT overwrite remembered state.
+settle()
+check(source == "WETYPE" && !imeInternalEnglish && !usTemporarilyEnabled && attempts == ["ABC", "US", "WETYPE"],
+      "stage 2 pulses non-ABC US layout after teardown to reset Shift-English, activates WeType in Pinyin, and cleans up US")
+let bounceHistory = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: history))
+check(bounceHistory["chatgpt"] == "WETYPE", "intermediate ABC/US transitions do not pollute remembered source")
+
+// Case 2: Switching to iTerm switches immediately to English layout without bounce delay.
+attempts.removeAll()
+front = "iterm"
+coordinator.applicationActivated()
+check(source == "ABC" && attempts == ["ABC"], "English mode switches directly to ASCII keyboard layout")
+settle()
+
+// Case 3: Coming from iTerm (already on ABC past deactivateDelay) skips stage 1 and resets directly via US -> WETYPE.
+imeInternalEnglish = true
+attempts.removeAll()
+front = "chatgpt"
+coordinator.applicationActivated()
+check(source == "US" && !imeInternalEnglish && usTemporarilyEnabled, "when IME is already inactive, US reset pulse runs immediately")
+coordinator.recordSelectedSource()
+settle()
+check(source == "WETYPE" && !imeInternalEnglish && !usTemporarilyEnabled && attempts == ["US", "WETYPE"],
+      "fast path from ABC resets Shift-English and cleans up temporary US layout")
+
+// Case 4: Mid-bounce app switch cancels pending CJKV selection AND cleans up temporary US layout.
+attempts.removeAll()
+imeInternalEnglish = true
+front = "iterm"
+coordinator.applicationActivated()
+settle()
+attempts.removeAll()
+front = "chatgpt"
+coordinator.applicationActivated()
+check(source == "US" && usTemporarilyEnabled, "reset pulse started for ChatGPT")
+front = "other"
+coordinator.applicationActivated()
+settle()
+check(source == "ABC" && !usTemporarilyEnabled && attempts == ["US"],
+      "leaving the app mid-bounce cancels delayed IME selection and disables temporary US layout")
+
+// Case 5: Premature document auto-restore to WETYPE during stage 1 retries deactivation so Shift-English still resets.
+imeInternalEnglish = true
+front = "antigravity"
+source = "WETYPE"
+imeControllerActive = true
+coordinator.applicationActivated()
+attempts.removeAll()
+front = "chatgpt"
+coordinator.applicationActivated()
+source = "WETYPE"
+imeControllerActive = true // Simulate macOS per-document auto-switch restoring WETYPE prematurely
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.25))
+check(source == "WETYPE" && !imeInternalEnglish && !usTemporarilyEnabled,
+      "premature document restore re-deactivates once and still guarantees Pinyin mode")
+coordinator.stop()
+
 print("PASS: \(checks) per-app input source checks")

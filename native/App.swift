@@ -268,7 +268,9 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
     func inputSourceStatus() -> [String: Any] {
         punctuation.update(bundleIDs: inputSourceSettings.punctuationApps)
         return [
-            "sources": InputSourceCoordinator.availableSources().map { ["id": $0.id, "name": $0.name] },
+            "sources": InputSourceCoordinator.availableSources().map {
+                ["id": $0.id, "name": $0.name, "kind": $0.kind]
+            },
             "accessibility": AXIsProcessTrusted(),
             "punctuationRunning": punctuation.isRunning,
             "punctuationStatus": punctuation.status

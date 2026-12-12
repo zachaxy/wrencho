@@ -42,16 +42,43 @@ async function refreshInputSourceStatus(){
   if(page==='inputSources')render();
 }
 
+function inputSourceLabel(source){
+  if(!source)return '';
+  if(source.kind==='pinyin')return source.name.includes('拼音')?source.name:`拼音（${source.name}）`;
+  if(source.kind==='chinese')return source.name.includes('中文')?source.name:`中文（${source.name}）`;
+  if(source.kind==='english')return source.name.includes('英文')?source.name:`英文（${source.name}）`;
+  return source.name;
+}
+
+function resolveModeSource(mode,sources){
+  if(mode==='mode:pinyin')return sources.find(item=>item.kind==='pinyin')||sources.find(item=>item.kind==='chinese');
+  if(mode==='mode:english')return sources.find(item=>item.kind==='english');
+  return null;
+}
+
+function describeDefaultSource(id,sources){
+  if(!id)return '';
+  if(id==='mode:pinyin'){
+    const matched=resolveModeSource(id,sources);
+    return matched?`默认使用 拼音（${matched.name}）`:inputSourceStatus?'默认使用 拼音（未检测到启用的中文输入法）':'默认使用 拼音';
+  }
+  if(id==='mode:english'){
+    const matched=resolveModeSource(id,sources);
+    return matched?`默认使用 英文（${matched.name}）`:inputSourceStatus?'默认使用 英文（未检测到英文键盘）':'默认使用 英文';
+  }
+  const source=sources.find(item=>item.id===id);
+  return source?'默认使用 '+inputSourceLabel(source):inputSourceStatus?'默认输入法已停用或不可用':'默认输入法待检查';
+}
+
 function inputSourcesPage(){
   const rules=config.inputSourceRules||[];
   const sources=inputSourceStatus?.sources||[];
   const rows=rules.map(rule=>{
-    const source=sources.find(item=>item.id===rule.defaultSourceID);
     const options=[];
     if(rule.defaultSourceID){
-      options.push(source?'默认使用 '+source.name:inputSourceStatus?'默认输入法已停用或不可用':'默认输入法待检查');
+      options.push(describeDefaultSource(rule.defaultSourceID,sources));
     }
-    if(rule.rememberLast)options.push('返回时恢复上次输入法');
+    if(rule.rememberLast)options.push('返回时恢复上次输入状态');
     if(rule.forceEnglishPunctuation)options.push('英文标点');
     return `<div class="row">
       <div class="text"><strong>${esc(rule.name)}</strong><small>${esc(options.join(' · '))}</small></div>
@@ -70,22 +97,33 @@ function inputSourcesPage(){
       ${accessibility?'':'<button class="secondary" data-action="ax-permission">前往授权</button>'}</div></div>`;
   }
   return `<div class="title-line"><h1>输入法</h1><button class="primary" data-action="input-rule-add">${icon('plus')}添加应用</button></div>
-    <p class="subtitle">为每个应用设置输入法、切回时的行为和标点格式。</p>
+    <p class="subtitle">为每个应用设置进入时的拼音/英文状态、切回记忆与标点格式。</p>
     <div class="panel"><div class="panel-title"><h3>应用规则</h3><span class="muted">${rules.length} 个应用</span></div>
-    ${rows||'<div class="empty">添加应用后，可为它选择默认输入法、记忆上次输入法或使用英文标点。</div>'}</div>${status}`;
+    ${rows||'<div class="empty">添加应用后，可为它选择默认使用拼音或英文、记忆上次状态或强制英文标点。</div>'}</div>${status}`;
 }
 
 function inputRuleFields(rule){
   const sources=inputSourceStatus.sources;
-  const unavailable=rule.defaultSourceID&&!sources.some(source=>source.id===rule.defaultSourceID);
-  return `<label for="default-input-source">默认输入法</label>
+  const isMode=rule.defaultSourceID==='mode:pinyin'||rule.defaultSourceID==='mode:english';
+  const unavailable=rule.defaultSourceID&&!isMode&&!sources.some(source=>source.id===rule.defaultSourceID);
+  const pinyinSource=resolveModeSource('mode:pinyin',sources);
+  const englishSource=resolveModeSource('mode:english',sources);
+  const hasModes=!!(pinyinSource||englishSource||isMode);
+  const modeOptions=hasModes?`<optgroup label="按输入状态（推荐）">
+    ${pinyinSource||rule.defaultSourceID==='mode:pinyin'?`<option value="mode:pinyin" ${rule.defaultSourceID==='mode:pinyin'?'selected':''}>拼音 / 中文${pinyinSource?`（自动使用 ${esc(pinyinSource.name)}）`:'（未启用中文输入法）'}</option>`:''}
+    ${englishSource||rule.defaultSourceID==='mode:english'?`<option value="mode:english" ${rule.defaultSourceID==='mode:english'?'selected':''}>英文${englishSource?`（自动使用 ${esc(englishSource.name)}）`:'（未启用英文键盘）'}</option>`:''}
+  </optgroup>`:'';
+  const sourceOptions=sources.map(source=>`<option value="${esc(source.id)}" ${source.id===rule.defaultSourceID?'selected':''}>${esc(inputSourceLabel(source))}</option>`).join('');
+  return `<label for="default-input-source">默认输入状态</label>
     <select id="default-input-source" name="defaultSourceID">
-      <option value="">保留当前输入法</option>
+      <option value="">保留当前输入状态</option>
       ${unavailable?`<option value="${esc(rule.defaultSourceID)}" selected>已停用或不可用 · ${esc(rule.defaultSourceID)}</option>`:''}
-      ${sources.map(source=>`<option value="${esc(source.id)}" ${source.id===rule.defaultSourceID?'selected':''}>${esc(source.name)}</option>`).join('')}
+      ${modeOptions}
+      ${hasModes&&sourceOptions?`<optgroup label="指定具体输入源">${sourceOptions}</optgroup>`:sourceOptions}
     </select>
-    <label><input type="checkbox" name="rememberLast" ${rule.rememberLast?'checked':''}> 记住上次使用的输入法</label>
-    <div class="muted">切回此应用时优先恢复上次使用的输入法。首次进入时使用上方设置。</div>
+    <div class="muted">选择「拼音 / 中文」时会自动重置第三方输入法的 Shift 临时英文状态，确保切入即打拼音。</div>
+    <label><input type="checkbox" name="rememberLast" ${rule.rememberLast?'checked':''}> 记住上次使用的输入状态</label>
+    <div class="muted">切回此应用时优先恢复离开前通过系统切换的中/英输入源。首次进入时使用上方设置。</div>
     <label><input type="checkbox" name="forceEnglishPunctuation" ${rule.forceEnglishPunctuation?'checked':''}> 强制英文标点</label>
     <div class="muted">使用中文输入法时，逗号、句号等按键输入英文标点。${inputSourceStatus.accessibility?'':'此功能需要辅助功能权限。'}</div>`;
 }

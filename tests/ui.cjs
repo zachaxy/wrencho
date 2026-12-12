@@ -17,6 +17,32 @@ test('input rule editor preserves a disabled input source and escapes applicatio
   assert(!html.includes('<Editor>'));
 });
 
+test('input rule page and editor clearly distinguish Pinyin vs English modes for both semantic and specific sources',()=>{
+  const context=ui();
+  const html=vm.runInNewContext(`
+    inputSourceStatus={
+      sources:[
+        {id:'com.apple.keylayout.ABC',name:'ABC',kind:'english'},
+        {id:'com.tencent.inputmethod.wetype.pinyin',name:'微信输入法',kind:'pinyin'}
+      ],
+      accessibility:true
+    };
+    config={
+      inputSourceRules:[
+        {bundleID:'com.googlecode.iterm2',name:'iTerm',defaultSourceID:'com.apple.keylayout.ABC',rememberLast:false,forceEnglishPunctuation:true},
+        {bundleID:'com.openai.codex',name:'ChatGPT',defaultSourceID:'com.tencent.inputmethod.wetype.pinyin',rememberLast:false,forceEnglishPunctuation:false},
+        {bundleID:'com.tencent.xinWeChat',name:'微信',defaultSourceID:'mode:pinyin',rememberLast:true,forceEnglishPunctuation:false},
+        {bundleID:'com.microsoft.VSCode',name:'VS Code',defaultSourceID:'mode:english',rememberLast:false,forceEnglishPunctuation:false}
+      ]
+    };
+    inputSourcesPage()+inputRuleFields(config.inputSourceRules[2]);
+  `,context);
+  assert.match(html,/默认使用 英文（ABC） · 英文标点/);
+  assert.match(html,/默认使用 拼音（微信输入法）/);
+  assert.match(html,/value="mode:pinyin" selected>拼音 \/ 中文（自动使用 微信输入法）/);
+  assert.match(html,/value="mode:english" >英文（自动使用 ABC）/);
+});
+
 test('input rule edits apply only after saving, preserve other settings and support independent options',async()=>{
   const context=ui(), requests=[];
   let failNextSave=true;

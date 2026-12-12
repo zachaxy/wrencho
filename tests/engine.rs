@@ -383,7 +383,15 @@ fn input_source_rules_survive_restart_and_invalid_updates_preserve_saved_rules()
         "bundleID": "com.apple.Terminal", "name": "终端", "defaultSourceID": null,
         "rememberLast": false, "forceEnglishPunctuation": true
     });
-    config["inputSourceRules"] = json!([rule]);
+    let pinyin_rule = json!({
+        "bundleID": "com.openai.codex", "name": "ChatGPT", "defaultSourceID": "mode:pinyin",
+        "rememberLast": false, "forceEnglishPunctuation": false
+    });
+    let english_rule = json!({
+        "bundleID": "com.googlecode.iterm2", "name": "iTerm", "defaultSourceID": "mode:english",
+        "rememberLast": false, "forceEnglishPunctuation": true
+    });
+    config["inputSourceRules"] = json!([rule, pinyin_rule, english_rule]);
     engine
         .execute(json!({"cmd":"save_config","config":config}))
         .unwrap();
