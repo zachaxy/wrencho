@@ -31,11 +31,19 @@ final class FinderActions {
 
     @discardableResult func run(_ request: [String: Any]) throws -> String? {
         let command = request["cmd"] as? String ?? ""
-        let state = try execute(["cmd":"state"])
-        let config = state["config"] as? [String:Any] ?? [:]
-        let home = state["home"] as? String ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
         let directory = request["dir"] as? String ?? home + "/Desktop"
         let paths = request["paths"] as? [String] ?? []
+        var cachedState: [String: Any]?
+        func loadState() throws -> [String: Any] {
+            if let cachedState { return cachedState }
+            let loaded = try execute(["cmd":"state"])
+            cachedState = loaded
+            return loaded
+        }
+        func loadConfig() throws -> [String: Any] {
+            (try loadState()["config"] as? [String: Any]) ?? [:]
+        }
         func requireFiles() throws {
             if paths.isEmpty { throw FinderActionFailure(message:"请先在访达中选择文件或文件夹") }
         }
@@ -51,10 +59,21 @@ final class FinderActions {
         func finish(_ data: [String:Any], _ title: String) -> String? {
             let errors = data["errors"] as? [[String:Any]] ?? []
             if !errors.isEmpty {
-                let completed = (data["paths"] as? [String] ?? []).count
-                ui.result(title + "：部分项目未完成", text:"已完成 \(completed) 项\n\n" + errors.map {
+                let completedPaths = data["paths"] as? [String] ?? []
+                let completed = completedPaths.count
+                let detail = errors.map {
                     "\($0["source"] as? String ?? "")\n\($0["error"] as? String ?? "操作失败")"
-                }.joined(separator:"\n\n"), paths:data["paths"] as? [String] ?? [])
+                }.joined(separator:"\n\n")
+                let note = (data["preservedNewCut"] as? Bool == true)
+                    ? "\n\n提示：期间已记录新的剪切项目，未完成的原文件保留在原位置，未覆盖当前待粘贴列表。"
+                    : ""
+                let errorTargets = errors.compactMap { $0["target"] as? String }.filter { !$0.isEmpty }
+                let errorSources = errors.compactMap { $0["source"] as? String }.filter { !$0.isEmpty }
+                var revealPaths = completedPaths
+                for candidate in errorTargets + errorSources where !revealPaths.contains(candidate) {
+                    revealPaths.append(candidate)
+                }
+                ui.result(title + "：部分项目未完成", text:"已完成 \(completed) 项\n\n" + detail + note, paths:revealPaths)
                 return nil
             }
             return data["message"] as? String ?? title + "完成"
@@ -64,6 +83,8 @@ final class FinderActions {
             _ = try operation(command)
             return nil
         case "create", "create_custom":
+            let state = try loadState()
+            let config = (state["config"] as? [String:Any]) ?? [:]
             let templateID = request["template"] as? String
             let template = (config["templates"] as? [[String:Any]] ?? []).first { $0["id"] as? String == templateID }
             if templateID != nil && template == nil { throw FinderActionFailure(message:"模板不存在，请重新打开右键菜单") }
@@ -94,6 +115,7 @@ final class FinderActions {
             _ = try native("open",["paths":[destination]])
             return nil
         case "open_app":
+            let config = try loadConfig()
             _ = try native("open_app",["paths":paths.isEmpty ? [directory] : paths,"app":request["app"] as? String ?? "com.apple.Terminal","tab":config["terminalTab"] as? Bool ?? false])
             return nil
         case "cut", "paste", "cancel_cut", "folder_from_name", "writable":
@@ -117,7 +139,8 @@ final class FinderActions {
             return finish(try operation("rename",["name":answer["name"] ?? ""]),"重命名")
         case "delete", "dissolve":
             try requireFiles()
-            if command == "dissolve" || config["confirmDelete"] as? Bool != false {
+            let shouldConfirm = try (command == "dissolve" || (loadConfig()["confirmDelete"] as? Bool != false))
+            if shouldConfirm {
                 let title = command == "delete" ? "永久删除这些文件？" : "解散所选文件夹？"
                 let message = command == "delete" ? "此操作跳过废纸篓，无法撤销。" : "将内容移到上一级目录，再移除空文件夹；同名项目会另存。"
                 guard ui.confirm(title,message:message + "\n\n" + paths.joined(separator:"\n"),accept:command == "delete" ? "永久删除" : "解散") else { return nil }

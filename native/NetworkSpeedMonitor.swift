@@ -221,6 +221,8 @@ final class NetworkSpeedMonitor {
     private var dynamicStore: SCDynamicStore?
     private var observers = [NSObjectProtocol]()
     private var running = false
+    private var isSystemAsleep = false
+    private var isScreenAsleep = false
     private var generation = 0
 
     init(read: (() -> [NetworkInterfaceCounters]?)? = nil,
@@ -241,12 +243,27 @@ final class NetworkSpeedMonitor {
         precondition(Thread.isMainThread)
         guard !running else { return }
         running = true
+        isSystemAsleep = false
+        isScreenAsleep = false
         observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.cancelTimer()
+            guard let self else { return }
+            self.isSystemAsleep = true
+            self.cancelTimer()
         })
         observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.running else { return }
-            self.beginSampling()
+            guard let self else { return }
+            self.isSystemAsleep = false
+            self.resumeSamplingIfActive()
+        })
+        observers.append(center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.isScreenAsleep = true
+            self.cancelTimer()
+        })
+        observers.append(center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.isScreenAsleep = false
+            self.resumeSamplingIfActive()
         })
         beginSampling()
     }
@@ -254,9 +271,16 @@ final class NetworkSpeedMonitor {
     func stop() {
         precondition(Thread.isMainThread)
         running = false
+        isSystemAsleep = false
+        isScreenAsleep = false
         cancelTimer()
         for observer in observers { center.removeObserver(observer) }
         observers.removeAll()
+    }
+
+    private func resumeSamplingIfActive() {
+        guard running, !isSystemAsleep, !isScreenAsleep, timer == nil else { return }
+        beginSampling()
     }
 
     private func cancelTimer() {

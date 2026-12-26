@@ -145,11 +145,14 @@ check(reopened.entries.count == store.entries.count && reopened.lastError == nil
 check(reopened.pinboards.first?.name == "常用", "pinboard rename persisted")
 try reopened.write(id: richEntry.id, to: board)
 check(board.data(forType: .rtf) == rtf, "payload survives process-style reopen")
-let metadata = try Data(contentsOf: root.appendingPathComponent("state.json"))
-check(!String(data: metadata, encoding: .utf8)!.contains(png.base64EncodedString()), "binary images are not embedded in metadata JSON")
+let metadata = try Data(contentsOf: root.appendingPathComponent("clipboard.sqlite"))
+check(metadata.range(of: png) == nil, "binary images are not embedded in SQLite metadata DB")
+let tombstoneData = try Data(contentsOf: root.appendingPathComponent("state.json"))
+check(ClipboardSQLiteBridge.isValidTombstoneData(tombstoneData), "state.json holds version-2 tombstone blocking legacy readers")
 let mode = (try FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions] as! NSNumber).intValue
+let dbMode = (try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent("clipboard.sqlite").path)[.posixPermissions] as! NSNumber).intValue
 let fileMode = (try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent("state.json").path)[.posixPermissions] as! NSNumber).intValue
-check(mode == 0o700 && fileMode == 0o600, "private storage permissions")
+check(mode == 0o700 && dbMode == 0o600 && fileMode == 0o600, "private storage permissions on directory, SQLite DB, and tombstone")
 try reopened.clear()
 check(Set(reopened.entries.map { $0.id }) == Set([first.id, snippet.id]), "clear history preserves pinned items")
 try reopened.removePinboard(id: pin.id)
@@ -157,24 +160,41 @@ check(reopened.entries.allSatisfy { $0.pinboardIDs.isEmpty }, "deleting pinboard
 try reopened.clear(includePinned: true)
 check(reopened.entries.isEmpty, "explicit all-clear deletes entries")
 
+// Build a real legacy v1 state.json fixture (with expired + pinned entries and external payloads)
+// to verify one-way v1 -> SQLite migration, isolated backup, tombstone creation, and retention pruning!
 let retentionRoot = root.appendingPathComponent("retention")
-let retention = ClipboardStore(directory: retentionRoot)
-let old = try retention.addText("old")
-let pinnedOld = try retention.addText("pinned old")
-let retentionPin = try retention.addPinboard(name: "Keep")
-try retention.setPinned(id: pinnedOld.id, pinboardID: retentionPin.id, pinned: true)
-let retentionIndex = retentionRoot.appendingPathComponent("state.json")
-var fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: retentionIndex)) as! [String: Any]
-var fixtureEntries = fixture["entries"] as! [[String: Any]]
-for index in fixtureEntries.indices { fixtureEntries[index]["updatedAt"] = Date().addingTimeInterval(-40 * 86400).timeIntervalSinceReferenceDate }
-fixture["entries"] = fixtureEntries
-try JSONSerialization.data(withJSONObject: fixture).write(to: retentionIndex)
+try FileManager.default.createDirectory(at: retentionRoot.appendingPathComponent("payloads"), withIntermediateDirectories: true)
+let oldID = UUID().uuidString
+let pinnedOldID = UUID().uuidString
+let retentionPinID = UUID().uuidString
+let expiredTimestamp = Date().addingTimeInterval(-40 * 86400)
+let dummyPayload = try PropertyListEncoder().encode([[ClipboardRepresentation(type: NSPasteboard.PasteboardType.string.rawValue, data: Data("old".utf8))]])
+try dummyPayload.write(to: retentionRoot.appendingPathComponent("payloads/\(oldID).plist"))
+try dummyPayload.write(to: retentionRoot.appendingPathComponent("payloads/\(pinnedOldID).plist"))
+let legacyV1Fixture = LegacyClipboardStateV1(
+    version: 1,
+    entries: [
+        ClipboardEntry(id: pinnedOldID, title: "pinned old", text: "pinned old", kind: "text",
+                       sourceApp: "App", sourceBundleID: "app.test", createdAt: expiredTimestamp,
+                       updatedAt: expiredTimestamp, pinboardIDs: [retentionPinID], ocrText: "", fingerprint: "fp-pinned"),
+        ClipboardEntry(id: oldID, title: "old", text: "old", kind: "text",
+                       sourceApp: "App", sourceBundleID: "app.test", createdAt: expiredTimestamp,
+                       updatedAt: expiredTimestamp, pinboardIDs: [], ocrText: "", fingerprint: "fp-old")
+    ],
+    pinboards: [ClipboardPinboard(id: retentionPinID, name: "Keep", color: "5B8DEF", itemOrder: [pinnedOldID])],
+    settings: ClipboardSettings()
+)
+try JSONEncoder().encode(legacyV1Fixture).write(to: retentionRoot.appendingPathComponent("state.json"), options: .atomic)
 let retentionReloaded = ClipboardStore(directory: retentionRoot)
-check(retentionReloaded.entries.map { $0.id } == [pinnedOld.id], "read-only reopen hides expired history immediately")
+check(retentionReloaded.lastError == nil, "legacy v1 state.json migrates cleanly to SQLite")
+check(FileManager.default.fileExists(atPath: retentionRoot.appendingPathComponent("clipboard.sqlite").path), "migration creates clipboard.sqlite")
+check(FileManager.default.fileExists(atPath: retentionReloaded.migrationBackupURL.path), "migration archives v1 backup outside state.json")
+check(ClipboardSQLiteBridge.isValidTombstoneData(try Data(contentsOf: retentionRoot.appendingPathComponent("state.json"))), "migration writes version-2 tombstone at state.json")
+check(retentionReloaded.entries.map { $0.id } == [pinnedOldID], "read-only reopen hides expired history immediately after v1 migration")
 var retentionSettings = retentionReloaded.settings; retentionSettings.retentionDays = 30
 try retentionReloaded.updateSettings(retentionSettings)
-check(retentionReloaded.entries.map { $0.id } == [pinnedOld.id], "retention expires old history but preserves pinboard items")
-check(!FileManager.default.fileExists(atPath: retentionRoot.appendingPathComponent("payloads/" + old.id + ".plist").path), "retention deletes expired binary payload")
+check(retentionReloaded.entries.map { $0.id } == [pinnedOldID], "retention expires old history but preserves pinboard items")
+check(!FileManager.default.fileExists(atPath: retentionRoot.appendingPathComponent("payloads/" + oldID + ".plist").path), "retention deletes expired binary payload")
 
 let corruptRoot = root.appendingPathComponent("corrupt")
 try FileManager.default.createDirectory(at: corruptRoot, withIntermediateDirectories: true)
@@ -354,4 +374,69 @@ check(retryNotifications == 0, "timer does not repeatedly retry an unchanged fai
 try FileManager.default.removeItem(at: payloadDirectory)
 try retryStore.flushPendingCapture()
 check(retryStore.entries.map { $0.text } == ["retry the pending copy"], "failed pending copy remains eligible for retry without another copy action")
+
+// Verify demand-driven monitoring stops idle 0.5s polling when disabled or paused,
+// embedded U+0000 NUL fidelity, >64KiB tail edit/search, Foundation Unicode collation,
+// A/B capture ordering with late versioned OCR, and cancellable async search.
+let perfRoot = root.appendingPathComponent("sqlite-perf-semantics")
+let perfBoard = NSPasteboard(name: NSPasteboard.Name("rightclick.perf-tests." + UUID().uuidString))
+defer { perfBoard.releaseGlobally() }
+let perfStore = ClipboardStore(directory: perfRoot, monitorPasteboard: perfBoard)
+perfStore.startMonitoring()
+check(!perfStore.isCapturePollingActive, "disabled store does not run background 0.5s pasteboard timer")
+var perfSettings = perfStore.settings; perfSettings.enabled = true
+try perfStore.updateSettings(perfSettings)
+check(perfStore.isCapturePollingActive, "enabling capture starts pasteboard timer")
+perfSettings.paused = true
+try perfStore.updateSettings(perfSettings)
+check(!perfStore.isCapturePollingActive, "pausing capture stops 0.5s pasteboard timer immediately")
+perfSettings.paused = false
+try perfStore.updateSettings(perfSettings)
+check(perfStore.isCapturePollingActive, "resuming capture restarts pasteboard timer")
+perfStore.stopMonitoring()
+check(!perfStore.isCapturePollingActive, "stopMonitoring stops active timer")
+
+let nulText = "prefix\0embedded-nul-target\0suffix"
+let nulEntry = try perfStore.addText(nulText, title: "NUL\0Title")
+let reopenedNul = ClipboardStore(directory: perfRoot)
+check(reopenedNul.entries.first { $0.id == nulEntry.id }?.text == nulText, "SQLite preserves embedded U+0000 bytes losslessly")
+check(reopenedNul.query(text: "embedded-nul-target").map(\.id) == [nulEntry.id], "search matches past embedded U+0000 bytes")
+
+let longPrefix = String(repeating: "长文段落A1B2C3D4", count: 8000) // > 64 KiB UTF-8
+let longEntry = try perfStore.addText(longPrefix + "_TAIL_ANCHOR_9981", title: "长文档")
+check(perfStore.query(text: "TAIL_ANCHOR_9981").map(\.id) == [longEntry.id], "search hits keywords past 64 KiB")
+try perfStore.edit(id: longEntry.id, text: "首字修改_" + longPrefix + "_TAIL_ANCHOR_9981", title: "长文档已改")
+check(ClipboardStore(directory: perfRoot).entries.first { $0.id == longEntry.id }?.text.hasSuffix("_TAIL_ANCHOR_9981") == true,
+      "editing a >64 KiB text preserves the full tail without preview truncation")
+
+let eszett = try perfStore.addText("Straße")
+let ligature = try perfStore.addText("ﬁsh")
+perfBoard.clearContents(); perfBoard.setString("İ", forType: .string)
+let dottedI = try perfStore.capture(from: perfBoard, sourceApp: "AppA", sourceBundleID: "app.a")!
+check(perfStore.query(text: "STRASSE").contains { $0.id == eszett.id }, "Foundation localizedCaseInsensitiveContains matches Straße for STRASSE")
+check(perfStore.query(text: "FISH").contains { $0.id == ligature.id }, "Foundation localizedCaseInsensitiveContains matches ﬁsh for FISH")
+check(!perfStore.query(text: "i").contains { $0.id == dottedI.id }, "Foundation localizedCaseInsensitiveContains does not false-match İ for i")
+
+// Copy A (image), then Copy B (text), then late OCR for A arrives: order stays [B, A], stale contentVersion rejected!
+let imgItemA = NSPasteboardItem(); imgItemA.setData(png, forType: .png)
+perfBoard.clearContents(); _ = perfBoard.writeObjects([imgItemA])
+let entryA = try perfStore.capture(from: perfBoard, sourceApp: "AppA", sourceBundleID: "app.a")!
+perfBoard.clearContents(); perfBoard.setString("Entry B newest", forType: .string)
+let entryB = try perfStore.capture(from: perfBoard, sourceApp: "AppB", sourceBundleID: "app.b")!
+check(perfStore.entries.prefix(2).map(\.id) == [entryB.id, entryA.id], "B precedes A after sequential copies")
+try perfStore.applyRecognizedOCRForTesting(entryID: entryA.id, contentVersion: 999, fingerprint: entryA.fingerprint, text: "STALE_VERSION_OCR")
+check(perfStore.query(text: "STALE_VERSION_OCR").isEmpty, "mismatched contentVersion OCR writeback is rejected")
+try perfStore.applyRecognizedOCRForTesting(entryID: entryA.id, contentVersion: entryA.contentVersion, fingerprint: entryA.fingerprint, text: "LATE_VALID_OCR_A")
+check(perfStore.entries.prefix(2).map(\.id) == [entryB.id, entryA.id], "late OCR backfill updates A in place without reordering [B, A]")
+check(perfStore.query(text: "LATE_VALID_OCR_A").map(\.id) == [entryA.id], "late OCR text is persisted and searchable")
+
+var asyncResults = [[String]]()
+let g1 = perfStore.searchAsync(text: "STRASSE") { entries in asyncResults.append(entries.map(\.id)) }
+let g2 = perfStore.searchAsync(text: "LATE_VALID_OCR_A") { entries in asyncResults.append(entries.map(\.id)) }
+check(g2 > g1, "async search generation increments monotonically")
+let asyncDeadline = Date().addingTimeInterval(3)
+while asyncResults.isEmpty && Date() < asyncDeadline {
+    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+}
+check(asyncResults.last == [entryA.id], "latest async search generation delivers exact result")
 print("Clipboard core: \(checks) checks passed")

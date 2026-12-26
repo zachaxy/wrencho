@@ -6,6 +6,7 @@ final class RustClickFinderSync:FIFinderSync {
     var settings:[String:Any]=[:]
     let actions=MenuActionStore()
     private var volumeMonitor: FinderVolumeMonitor?
+    private var lastConfigChangeCount: Int?
     override init() {
         super.init()
         volumeMonitor = FinderVolumeMonitor {
@@ -18,8 +19,25 @@ final class RustClickFinderSync:FIFinderSync {
             userInfo: nil, deliverImmediately: true)
         loadConfig()
     }
-    func loadConfig(){if let s=NSPasteboard(name:NSPasteboard.Name("dev.rustclick.menuConfig")).string(forType:.string),let data=s.data(using:.utf8),let value=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any]{settings=value}}
-    @objc func update(_ n:Notification){if let s=n.object as? String,let data=s.data(using:.utf8),let c=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any]{settings=c}}
+    func loadConfig() {
+        let board = NSPasteboard(name: NSPasteboard.Name("dev.rustclick.menuConfig"))
+        let countBefore = board.changeCount
+        if let last = lastConfigChangeCount, last == countBefore, !settings.isEmpty { return }
+        guard let s = board.string(forType: .string),
+              board.changeCount == countBefore,
+              let data = s.data(using: .utf8),
+              let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return
+        }
+        settings = value
+        lastConfigChangeCount = countBefore
+    }
+    @objc func update(_ n:Notification) {
+        // Use the notification only as a reload hint so late notifications cannot
+        // overwrite newer pasteboard state; keep last valid settings on transient tears.
+        lastConfigChangeCount = nil
+        loadConfig()
+    }
     override var toolbarItemName:String{"趁手"}
     override var toolbarItemToolTip:String{"新建文件与常用操作"}
     override var toolbarItemImage:NSImage{ToolboxIcon.image}

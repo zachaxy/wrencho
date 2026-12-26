@@ -154,6 +154,35 @@ do {
     try actions.run(request("create",["format":"txt"]))
     let nativeCommands = requests.dropFirst(createStart).compactMap { ($0["request"] as? [String:Any])?["cmd"] as? String }
     try check(nativeCommands == ["open","beep"], "Creation must honor existing open-after-create and sound preferences")
+    let lazyStateStart = requests.count
+    try actions.run(request("cut",["paths":[root.appendingPathComponent("自动打开.txt").path]]))
+    try actions.run(request("cancel_cut"))
+    let lazyStateCommands = requests.dropFirst(lazyStateStart).compactMap { $0["cmd"] as? String }
+    try check(lazyStateCommands == ["cut", "cancel_cut"], "Fast cut/cancel_cut actions must not eagerly query engine state")
+    var mockCalls = [String]()
+    let mockUI = TestUI()
+    let mockActions = FinderActions(execute: { payload in
+        let cmd = payload["cmd"] as? String ?? ""
+        mockCalls.append(cmd)
+        if cmd == "paste" {
+            return [
+                "paths": ["/tmp/ok.txt"],
+                "errors": [[
+                    "source": "/tmp/failed_src.txt",
+                    "target": "/tmp/failed_dst.txt",
+                    "error": "清理原文件失败"
+                ]],
+                "preservedNewCut": true
+            ]
+        }
+        return [:]
+    }, ui: mockUI)
+    _ = try mockActions.run(["cmd": "copy_path", "dir": "/tmp", "paths": ["/tmp/ok.txt"]])
+    try check(mockCalls == ["copy_path"], "Fast copy_path action must not eagerly query engine state")
+    _ = try mockActions.run(["cmd": "paste", "dir": "/tmp"])
+    try check(mockUI.results.last?.1.contains("期间已记录新的剪切项目") == true &&
+              mockUI.results.last?.2 == ["/tmp/ok.txt", "/tmp/failed_dst.txt", "/tmp/failed_src.txt"],
+              "Partial paste failure with preservedNewCut must surface preservation notice and reveal paths")
     do {
         try actions.run(request("unsupported"))
         throw FinderActionFailure(message:"Unknown actions must fail without opening the console")

@@ -59,10 +59,10 @@ final class ClipboardCoordinator: NSObject {
             if old != self.stack.ids && !self.advancing { self.prepareNext() }
             self.registerShortcuts()
         }
-        store.onCapture = { [weak self] entry in
+        store.onCaptureWithChangeCount = { [weak self] entry, observedCount in
             guard let self = self, self.stack.active else { return }
             self.stack.append(entry.id)
-            self.capturedChange = self.pasteboard.changeCount
+            self.capturedChange = observedCount
             if !self.advancing { self.prepareNext() }
         }
         store.startMonitoring()

@@ -7,7 +7,8 @@ import UniformTypeIdentifiers
 
 private var backend: (@convention(c) (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?)!
 private var releaseBackend: (@convention(c) (UnsafeMutablePointer<CChar>?) -> Void)!
-private let worker = DispatchQueue(label: "dev.rustclick.engine", qos: .userInitiated)
+private let worker = DispatchQueue(label: "dev.rustclick.engine", qos: .userInitiated, attributes: .concurrent)
+private let fastWorker = DispatchQueue(label: "dev.rustclick.fast", qos: .userInteractive, attributes: .concurrent)
 private var controller: AppController!
 func encode(_ v: Any) -> String { String(data: (try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed,.sortedKeys])) ?? Data("{}".utf8), encoding: .utf8)! }
 func decode(_ s:String) -> [String:Any] { (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String:Any] ?? [:] }
@@ -237,21 +238,33 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
         translation.stop()
     }
     func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void){let url=action.request.url;decisionHandler(url?.isFileURL==true && url!.path.hasPrefix(Bundle.main.resourceURL!.appendingPathComponent("ui").path+"/") ? .allow:.cancel)}
-    func userContentController(_ c:WKUserContentController,didReceive message:WKScriptMessage){guard message.frameInfo.isMainFrame,let body=message.body as? [String:Any],let id=body["id"] as? Int,let req=body["request"] as? [String:Any]else{return};if req["cmd"] as? String == "ready"{ready=true;let queued=pending;pending=[];for v in queued{incoming(v)};resolve(id,["ok":true,"data":[:]]);return};worker.async{let result=engine(req);DispatchQueue.main.async{self.resolve(id,result)}}}
+    private static let fastCommands: Set<String> = [
+        "state", "save_config", "copy_path", "copy_name", "cut", "cancel_cut",
+        "favorite", "open_app", "open_default", "finder_show", "finder_hide",
+        "extension_hide", "extension_show", "native"
+    ]
+    private func queue(for request: [String: Any]) -> DispatchQueue {
+        let cmd = request["cmd"] as? String ?? ""
+        return Self.fastCommands.contains(cmd) ? fastWorker : worker
+    }
+    func userContentController(_ c:WKUserContentController,didReceive message:WKScriptMessage){guard message.frameInfo.isMainFrame,let body=message.body as? [String:Any],let id=body["id"] as? Int,let req=body["request"] as? [String:Any]else{return};if req["cmd"] as? String == "ready"{ready=true;let queued=pending;pending=[];for v in queued{incoming(v)};resolve(id,["ok":true,"data":[:]]);return};queue(for: req).async{let result=engine(req);DispatchQueue.main.async{self.resolve(id,result)}}}
     func resolve(_ id:Int,_ v:[String:Any]){web?.evaluateJavaScript("window.__resolve(\(id),\(encode(v)))",completionHandler:nil)}
     func incoming(_ v:[String:Any]) {
         FinderRequestRouting.route(v, execute: { request in
-            worker.async {
-                let actions = FinderActions(execute: { request in
-                    if request["cmd"] as? String != "state" { self.finderUI.begin() }
-                    let result = engine(request)
+            self.queue(for: request).async {
+                var activeToken: UUID?
+                let actions = FinderActions(execute: { opRequest in
+                    if opRequest["cmd"] as? String != "state", activeToken == nil {
+                        activeToken = self.finderUI.begin()
+                    }
+                    let result = engine(opRequest)
                     guard result["ok"] as? Bool == true else {
                         throw FinderActionFailure(message:result["error"] as? String ?? "操作失败")
                     }
                     return result["data"] as? [String:Any] ?? [:]
                 }, ui:self.finderUI)
-                do { self.finderUI.finish(try actions.run(request)) }
-                catch { self.finderUI.finish(nil); self.finderUI.result("操作未完成",text:error.localizedDescription,paths:[]) }
+                do { self.finderUI.finish(try actions.run(request), token: activeToken) }
+                catch { self.finderUI.finish(nil, token: activeToken); self.finderUI.result("操作未完成",text:error.localizedDescription,paths:[]) }
             }
         }, present: { request in
             self.show()
@@ -404,25 +417,34 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
         let hint = "趁手 · 单击打开，右键查看更多"
         switch nextState {
         case .iconOnly:
-            status.length = NSStatusItem.squareLength
-            button.attributedTitle = NSAttributedString(string: "")
-            button.imagePosition = .imageOnly
-            button.image = ToolboxIcon.image
-            button.imageScaling = .scaleProportionallyDown
-            button.toolTip = hint
+            if abs(status.length - NSStatusItem.squareLength) > 0.5 {
+                status.length = NSStatusItem.squareLength
+            }
+            if !button.attributedTitle.string.isEmpty {
+                button.attributedTitle = NSAttributedString(string: "")
+            }
+            if button.imagePosition != .imageOnly { button.imagePosition = .imageOnly }
+            if button.image !== ToolboxIcon.image { button.image = ToolboxIcon.image }
+            if button.imageScaling != .scaleProportionallyDown { button.imageScaling = .scaleProportionallyDown }
+            if button.toolTip != hint { button.toolTip = hint }
             button.setAccessibilityLabel("趁手")
             lastSpeedImage = nil
         case let .networkSpeed(download, upload, detail):
             if !nextState.hasSameRates(as: lastTrayState) || lastSpeedImage == nil {
                 let image = NetworkSpeedStatusImage.make(download: download, upload: upload)
                 lastSpeedImage = image
-                button.attributedTitle = NSAttributedString(string: "")
+                if !button.attributedTitle.string.isEmpty {
+                    button.attributedTitle = NSAttributedString(string: "")
+                }
                 button.image = image
-                button.imagePosition = .imageOnly
-                button.imageScaling = .scaleNone
-                status.length = image.size.width
+                if button.imagePosition != .imageOnly { button.imagePosition = .imageOnly }
+                if button.imageScaling != .scaleNone { button.imageScaling = .scaleNone }
+                if abs(status.length - image.size.width) > 0.5 {
+                    status.length = image.size.width
+                }
             }
-            button.toolTip = "\(hint)\n\(detail)"
+            let tip = "\(hint)\n\(detail)"
+            if button.toolTip != tip { button.toolTip = tip }
             button.setAccessibilityLabel("趁手，\(detail)")
         }
         lastTrayState = nextState

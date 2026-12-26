@@ -9,7 +9,7 @@ use std::{
     io::{Read, Write},
     os::{
         macos::fs::MetadataExt,
-        unix::{ffi::OsStrExt, fs::PermissionsExt},
+        unix::{ffi::OsStrExt, fs::PermissionsExt, io::AsRawFd},
     },
     path::{Path, PathBuf},
     process::Command,
@@ -17,6 +17,79 @@ use std::{
 };
 unsafe extern "C" {
     fn lchflags(path: *const libc::c_char, flags: u32) -> libc::c_int;
+    fn copyfile(
+        from: *const libc::c_char,
+        to: *const libc::c_char,
+        state: *mut libc::c_void,
+        flags: u32,
+    ) -> libc::c_int;
+}
+const COPYFILE_ACL: u32 = 1 << 0;
+const COPYFILE_STAT: u32 = 1 << 1;
+const COPYFILE_XATTR: u32 = 1 << 2;
+const COPYFILE_DATA: u32 = 1 << 3;
+const COPYFILE_ALL: u32 = COPYFILE_ACL | COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_DATA;
+const COPYFILE_NOFOLLOW_SRC: u32 = 1 << 18;
+const COPYFILE_NOFOLLOW_DST: u32 = 1 << 19;
+const COPYFILE_NOFOLLOW: u32 = COPYFILE_NOFOLLOW_SRC | COPYFILE_NOFOLLOW_DST;
+const COPYFILE_CLONE: u32 = 1 << 24;
+
+pub struct CrossProcessFileLock {
+    file: File,
+}
+
+impl CrossProcessFileLock {
+    pub fn acquire(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("无法获取跨进程文件锁");
+        }
+        Ok(Self { file })
+    }
+
+    pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
+        if !exists(path)
+            && let Some(parent) = path.parent()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(_) => return Ok(None),
+        };
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            Ok(Some(Self { file }))
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                Ok(None)
+            } else {
+                Err(err).context("无法检测跨进程文件锁状态")
+            }
+        }
+    }
+}
+
+impl Drop for CrossProcessFileLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 static SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn id() -> String {
@@ -148,14 +221,37 @@ pub fn protected(p: &Path) -> Result<()> {
     );
     Ok(())
 }
+pub fn copy_regular_file(src: &Path, dst: &Path) -> Result<()> {
+    let c_src = CString::new(src.as_os_str().as_bytes())?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())?;
+    let rc = unsafe {
+        copyfile(
+            c_src.as_ptr(),
+            c_dst.as_ptr(),
+            std::ptr::null_mut(),
+            COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("无法复制文件：{}", src.display()));
+    }
+    Ok(())
+}
 pub fn copy_one(src: &Path, dest: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src)
+        .with_context(|| format!("文件不存在或无法读取：{}", src.display()))?;
     let tmp = dest.parent().unwrap().join(format!(".rustclick-{}", id()));
     let result = (|| {
-        run(Command::new("/usr/bin/ditto")
-            .arg("--rsrc")
-            .arg("--extattr")
-            .arg(src)
-            .arg(&tmp))?;
+        if meta.file_type().is_file() {
+            copy_regular_file(src, &tmp)?;
+        } else {
+            run(Command::new("/usr/bin/ditto")
+                .arg("--rsrc")
+                .arg("--extattr")
+                .arg(src)
+                .arg(&tmp))?;
+        }
         rename_exclusive(&tmp, dest)
     })();
     if result.is_err() && exists(&tmp) {

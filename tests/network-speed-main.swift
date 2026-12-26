@@ -168,6 +168,18 @@ check(calls.value == stoppedReads && updates.count == stoppedUpdates, "stop remo
 monitor.start()
 waitUntil { updates.count > stoppedUpdates }
 check(updates.last?.status == .warmingUp, "re-enabling never includes the disabled period")
+center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+let screenSleepReads = calls.value
+wait(1.15)
+check(calls.value == screenSleepReads, "display sleep cancels 1-second sysctl polling")
+center.post(name: NSWorkspace.willSleepNotification, object: nil)
+center.post(name: NSWorkspace.didWakeNotification, object: nil)
+wait(1.15)
+check(calls.value == screenSleepReads, "DarkWake while display remains asleep keeps polling paused")
+let updatesBeforeScreenWake = updates.count
+center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+waitUntil { updates.count > updatesBeforeScreenWake }
+check(updates.last?.status == .warmingUp, "display wake starts a fresh warmingUp sampling session")
 monitor.stop()
 
 // A slow read may finish after disable. It must neither update the UI nor seed a later session.

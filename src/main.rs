@@ -3,11 +3,11 @@ use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, c_char},
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::OnceLock,
 };
-static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
+static ENGINE: OnceLock<Engine> = OnceLock::new();
 fn dispatch(v: Value) -> Value {
-    let result = std::panic::catch_unwind(|| ENGINE.get().unwrap().lock().unwrap().execute(v));
+    let result = std::panic::catch_unwind(|| ENGINE.get().unwrap().execute_shared(v));
     match result {
         Ok(Ok(data)) => json!({"ok":true,"data":data}),
         Ok(Err(e)) => json!({"ok":false,"error":format!("{e:#}")}),
@@ -37,7 +37,7 @@ fn main() -> anyhow::Result<()> {
             PathBuf::from(std::env::var("HOME").unwrap())
                 .join("Library/Application Support/RustClick")
         });
-    ENGINE.set(Mutex::new(Engine::new(root))).ok();
+    ENGINE.set(Engine::new(root)).ok();
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--request") {
         let request: Value = serde_json::from_str(

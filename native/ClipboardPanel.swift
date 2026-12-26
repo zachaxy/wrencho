@@ -245,7 +245,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
     var onPaste: (([ClipboardEntry], Bool) -> Void)?
     var onStartStack: (() -> Void)?
     var onPasteNext: (() -> Void)?
-    var shortcutWarning: String? { didSet { refresh() } }
+    var shortcutWarning: String? { didSet { refreshIfVisible() } }
     private let search = ClipboardSearchField()
     private let kind = NSPopUpButton()
     private let source = NSPopUpButton()
@@ -265,6 +265,10 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
     private var menuDepth = 0
     private var pinnedOpen = false
     var isPinnedOpen: Bool { pinnedOpen }
+    private var hasBeenShown = false
+    private var needsDeferredRefresh = false
+    private(set) var refreshPassCount = 0
+    private var panelSearchGeneration: UInt64 = 0
     private var newestKnownEntryID: String?
     private var resetSelectionOnNextRefresh = false
     private var actionButtons: [NSButton] = []
@@ -303,7 +307,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         super.init()
         buildWindow()
         let previous = store.onChange
-        store.onChange = { [weak self] in previous?(); self?.refresh() }
+        store.onChange = { [weak self] in previous?(); self?.refreshIfVisible() }
         localKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self, event.window === self.window, self.window.attachedSheet == nil else { return event }
             return self.handleKey(event) ? nil : event
@@ -316,7 +320,17 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         if let directory = previewDirectory { try? FileManager.default.removeItem(at: directory) }
     }
 
+    private func refreshIfVisible() {
+        if hasBeenShown && !window.isVisible {
+            needsDeferredRefresh = true
+            return
+        }
+        refresh()
+    }
+
     func show() {
+        hasBeenShown = true
+        needsDeferredRefresh = false
         if !window.isVisible {
             window.endEditing(for: nil)
             if !search.stringValue.isEmpty { search.stringValue = "" }
@@ -332,6 +346,8 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
     }
     func toggle() { window.isVisible && window.isKeyWindow ? hide() : show() }
     func hide() {
+        store.cancelAsyncSearches()
+        panelSearchGeneration &+= 1
         filterPopover?.close()
         closePreview()
         statusNote = nil
@@ -342,7 +358,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
     }
     func setStackStatus(active: Bool, count: Int) {
         stackStatus = active ? "队列已开启 · 剩余 \(count) 条" : nil
-        statusNote = nil; refresh()
+        statusNote = nil; refreshIfVisible()
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === quickLookWindow { closePreview() } else { hide() }
@@ -542,9 +558,48 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         statusNote = nil; refresh()
     }
 
+    private func applyTabFilter(_ candidates: [ClipboardEntry]) -> [ClipboardEntry] {
+        switch activeTab {
+        case 1: return candidates.filter { ["text", "link", "color"].contains($0.kind) }
+        case 2: return candidates.filter { $0.kind == "image" }
+        case 3: return candidates.filter { $0.kind == "files" }
+        case 4: return candidates.filter { !$0.pinboardIDs.isEmpty }
+        default: return candidates
+        }
+    }
+
+    private func applyFetchedRows(_ fetched: [ClipboardEntry], preservePreviousSelection: Bool,
+                                  selectedIDs: [String], currentID: String?, totalVisibleCount: Int) {
+        rows = applyTabFilter(fetched)
+        if !preservePreviousSelection {
+            currentRow = 0
+        } else {
+            currentRow = currentID.flatMap { id in rows.firstIndex { $0.id == id } } ?? min(currentRow, max(0, rows.count - 1))
+        }
+        table.reloadData()
+        var indices = IndexSet(rows.enumerated().compactMap { selectedIDs.contains($0.element.id) ? $0.offset : nil })
+        if indices.isEmpty, rows.indices.contains(currentRow) {
+            indices = IndexSet(integer: currentRow)
+        }
+        if !indices.isEmpty, !indices.contains(currentRow) {
+            currentRow = indices.first ?? 0
+        }
+        table.selectRowIndexes(indices, byExtendingSelection: false)
+        emptyState.isHidden = !rows.isEmpty
+        emptyState.stringValue = totalVisibleCount == 0
+            ? (store.settings.enabled
+                ? "还没有记录\n复制文字、图片或文件后，就能在这里找到。\n也可以拖入内容，或用 ⌘N 新建文本。"
+                : "开启左下角的“记录”，开始保存剪贴板。\n也可以拖入内容，或用 ⌘N 新建文本。")
+            : "没有找到匹配内容\n试试其他关键词，或重置筛选。"
+        updatePreview()
+    }
+
     func refresh() {
         guard !refreshing else { return }; refreshing = true; defer { refreshing = false }
-        let topEntryID = store.entries.first?.id
+        needsDeferredRefresh = false
+        refreshPassCount += 1
+        let visibleEntries = store.entries
+        let topEntryID = visibleEntries.first?.id
         let didCaptureNewTopEntry = topEntryID != nil && topEntryID != newestKnownEntryID
         newestKnownEntryID = topEntryID
         let forceResetToTop = resetSelectionOnNextRefresh
@@ -563,33 +618,18 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         boards.selectItem(at: boardIDs.firstIndex(where: { $0 == selectedBoard }) ?? 0)
         source.removeAllItems(); source.addItem(withTitle: "全部来源"); sourceIDs = [nil]
         var seen = Set<String>()
-        for entry in store.entries where !entry.sourceBundleID.isEmpty {
-            if seen.insert(entry.sourceBundleID).inserted { source.addItem(withTitle: entry.sourceApp.isEmpty ? entry.sourceBundleID : entry.sourceApp); sourceIDs.append(entry.sourceBundleID) }
+        var favorites = 0
+        for entry in visibleEntries {
+            if !entry.pinboardIDs.isEmpty { favorites += 1 }
+            if !entry.sourceBundleID.isEmpty, seen.insert(entry.sourceBundleID).inserted {
+                source.addItem(withTitle: entry.sourceApp.isEmpty ? entry.sourceBundleID : entry.sourceApp)
+                sourceIDs.append(entry.sourceBundleID)
+            }
         }
         source.selectItem(at: sourceIDs.firstIndex(where: { $0 == selectedSource }) ?? 0)
-        rows = store.query(text: search.stringValue, kind: selectedKind, sourceBundleID: selectedSourceID, since: selectedSince, pinboardID: selectedBoardID)
-        if activeTab == 1 { rows = rows.filter { ["text", "link", "color"].contains($0.kind) } }
-        else if activeTab == 2 { rows = rows.filter { $0.kind == "image" } }
-        else if activeTab == 3 { rows = rows.filter { $0.kind == "files" } }
-        else if activeTab == 4 { rows = rows.filter { !$0.pinboardIDs.isEmpty } }
-        if !preservePreviousSelection {
-            currentRow = 0
-        } else {
-            currentRow = currentID.flatMap { id in rows.firstIndex { $0.id == id } } ?? min(currentRow, max(0, rows.count - 1))
-        }
-        table.reloadData()
-        var indices = IndexSet(rows.enumerated().compactMap { selectedIDs.contains($0.element.id) ? $0.offset : nil })
-        if indices.isEmpty, rows.indices.contains(currentRow) {
-            indices = IndexSet(integer: currentRow)
-        }
-        if !indices.isEmpty, !indices.contains(currentRow) {
-            currentRow = indices.first ?? 0
-        }
-        table.selectRowIndexes(indices, byExtendingSelection: false)
         enabled.state = store.settings.enabled ? .on : .off
         pause.title = store.settings.paused ? "继续" : "暂停"; pause.isEnabled = store.settings.enabled
         window.sharingType = store.settings.hideInScreenCapture ? .none : .readOnly
-        let favorites = store.entries.filter { !$0.pinboardIDs.isEmpty }.count
         for (index, tab) in tabs.enumerated() {
             tab.state = activeTab == index ? .on : .off
             tab.contentTintColor = activeTab == index ? .controlAccentColor : .secondaryLabelColor
@@ -599,9 +639,26 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         let filtersActive = selectedBoardID != nil || selectedKind != nil || selectedSourceID != nil || selectedSince != nil
         filtersButton.title = filtersActive ? "已筛选" : "筛选"
         filtersButton.contentTintColor = filtersActive ? .controlAccentColor : .secondaryLabelColor
-        emptyState.isHidden = !rows.isEmpty
-        emptyState.stringValue = store.entries.isEmpty ? (store.settings.enabled ? "还没有记录\n复制文字、图片或文件后，就能在这里找到。\n也可以拖入内容，或用 ⌘N 新建文本。" : "开启左下角的“记录”，开始保存剪贴板。\n也可以拖入内容，或用 ⌘N 新建文本。") : "没有找到匹配内容\n试试其他关键词，或重置筛选。"
-        updatePreview()
+
+        let queryText = search.stringValue
+        panelSearchGeneration &+= 1
+        let expectedGeneration = panelSearchGeneration
+        let visibleCount = visibleEntries.count
+
+        if !queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && store.totalEntryCount > 500 {
+            store.searchAsync(text: queryText, kind: selectedKind, sourceBundleID: selectedSourceID,
+                              since: selectedSince, pinboardID: selectedBoardID) { [weak self] asyncMatches in
+                guard let self, self.panelSearchGeneration == expectedGeneration else { return }
+                self.applyFetchedRows(asyncMatches, preservePreviousSelection: preservePreviousSelection,
+                                      selectedIDs: selectedIDs, currentID: currentID, totalVisibleCount: visibleCount)
+            }
+        } else {
+            store.cancelAsyncSearches()
+            let syncMatches = store.query(text: queryText, kind: selectedKind, sourceBundleID: selectedSourceID,
+                                          since: selectedSince, pinboardID: selectedBoardID)
+            applyFetchedRows(syncMatches, preservePreviousSelection: preservePreviousSelection,
+                             selectedIDs: selectedIDs, currentID: currentID, totalVisibleCount: visibleCount)
+        }
     }
     private var selectedBoardID: String? { boardIDs.indices.contains(boards.indexOfSelectedItem) ? boardIDs[boards.indexOfSelectedItem] : nil }
     private var selectedSourceID: String? { sourceIDs.indices.contains(source.indexOfSelectedItem) ? sourceIDs[source.indexOfSelectedItem] : nil }
@@ -837,6 +894,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate, NSTableViewDat
         } catch { presentError(error.localizedDescription); return false }
     }
     private func handleKey(_ event: NSEvent) -> Bool {
+        if needsDeferredRefresh { refresh() }
         // The local monitor runs before the input method. Candidate confirmation,
         // navigation and cancellation must reach the field editor unchanged.
         if let inputClient = window.firstResponder as? NSTextInputClient, inputClient.hasMarkedText() {

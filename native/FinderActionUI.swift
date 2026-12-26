@@ -183,6 +183,7 @@ final class DesktopFinderUI: FinderActionUI {
     private var windows: [UUID:FinderResultWindow] = [:]
     private var notice: NSPanel?
     private var noticeToken = UUID()
+    private var activeOperations = Set<UUID>()
     func prompt(_ title: String, message: String, fields: [FinderField], accept: String) -> [String:String]? {
         onMain {
             hideNotice()
@@ -206,30 +207,42 @@ final class DesktopFinderUI: FinderActionUI {
     }
     func result(_ title: String, text: String, paths: [String]) {
         onMain {
-            hideNotice()
+            if activeOperations.isEmpty { hideNotice() }
             let id = UUID()
             windows[id] = FinderResultWindow(title:title,text:text,paths:paths) { [weak self] in self?.windows.removeValue(forKey:id) }
         }
     }
-    func begin() {
+    @discardableResult
+    func begin() -> UUID {
         onMain {
-            hideNotice()
-            let token = noticeToken
-            DispatchQueue.main.asyncAfter(deadline:.now() + 0.7) { [weak self] in
-                guard let self = self, self.noticeToken == token else { return }
-                self.showNotice("趁手正在处理…")
+            let opID = UUID()
+            activeOperations.insert(opID)
+            if notice == nil {
+                let token = noticeToken
+                DispatchQueue.main.asyncAfter(deadline:.now() + 0.7) { [weak self] in
+                    guard let self = self, self.noticeToken == token, !self.activeOperations.isEmpty else { return }
+                    self.showNotice("趁手正在处理…")
+                }
             }
+            return opID
         }
     }
-    func finish(_ message: String?) {
+    func finish(_ message: String?, token: UUID? = nil) {
         onMain {
+            if let token { activeOperations.remove(token) }
+            guard let message = message else {
+                if activeOperations.isEmpty { hideNotice() }
+                return
+            }
             hideNotice()
-            guard let message = message else { return }
             showNotice(message)
-            let token = noticeToken
+            let currentNotice = noticeToken
             DispatchQueue.main.asyncAfter(deadline:.now() + 2.5) { [weak self] in
-                guard let self = self, self.noticeToken == token else { return }
+                guard let self = self, self.noticeToken == currentNotice else { return }
                 self.hideNotice()
+                if !self.activeOperations.isEmpty {
+                    self.showNotice("趁手正在处理…")
+                }
             }
         }
     }

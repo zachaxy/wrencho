@@ -196,6 +196,19 @@ if let fallbackTable = descendants(fallbackCoordinator.panel.window.contentView!
 }
 try? FileManager.default.removeItem(at: fallbackDir)
 
+// Hidden panel skips full refresh passes on background store mutations and catches up on next show().
+clipboard.show()
+clipboard.hide()
+let hiddenRefreshCount = clipboard.refreshPassCount
+_ = try store.addText("Deferred capture while hidden #1")
+let newestDeferred = try store.addText("Deferred capture while hidden #2")
+check(clipboard.refreshPassCount == hiddenRefreshCount,
+      "hidden clipboard panel skips background refresh passes while dismissed")
+clipboard.show()
+check(clipboard.refreshPassCount == hiddenRefreshCount + 1 && store.entries.first?.id == newestDeferred.id,
+      "re-showing clipboard panel performs a single deferred refresh with latest entries")
+clipboard.hide()
+
 translation.hide()
 clipboard.hide()
 board.releaseGlobally()

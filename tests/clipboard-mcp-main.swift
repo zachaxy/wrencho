@@ -18,24 +18,22 @@ let board = try store.addPinboard(name: "项目\n资料")
 let pinned = try store.addText("保留的资料\n\"jsonrpc\":\"2.0\"", title: "中文收藏", pinboardID: board.id)
 let privateItem = try store.addText("不在收藏夹中的私密历史")
 let long = try store.addText(String(repeating: "长", count: 18000), pinboardID: board.id)
-let image = try store.addText("OCR fixture", pinboardID: board.id)
-let copiedFile = try store.addText(root.appendingPathComponent("copied-secret.txt").path, pinboardID: board.id)
-try "FILE_CONTENT_MUST_NOT_BE_READ".write(to: root.appendingPathComponent("copied-secret.txt"), atomically: true, encoding: .utf8)
+let imageItem = NSPasteboardItem()
+let tinyPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlS8AAAAASUVORK5CYII=")!
+imageItem.setData(tinyPNG, forType: .png)
+let imageBoard = NSPasteboard(name: NSPasteboard.Name("rightclick.mcp.fixture." + UUID().uuidString))
+defer { imageBoard.releaseGlobally() }
+imageBoard.clearContents(); _ = imageBoard.writeObjects([imageItem])
+let image = try store.importContent(from: imageBoard)!
+try store.setPinned(id: image.id, pinboardID: board.id, pinned: true)
+try store.applyRecognizedOCRForTesting(entryID: image.id, contentVersion: image.contentVersion, fingerprint: image.fingerprint, text: "截图中识别的中文合同")
 
-// The fixture stores OCR as a normal persisted field; no image recognition or user pasteboard is needed.
-let index = directory.appendingPathComponent("state.json")
-var fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String: Any]
-var fixtureEntries = fixture["entries"] as! [[String: Any]]
-for i in fixtureEntries.indices {
-    if fixtureEntries[i]["id"] as? String == image.id {
-        fixtureEntries[i]["text"] = ""
-        fixtureEntries[i]["kind"] = "image"
-        fixtureEntries[i]["ocrText"] = "截图中识别的中文合同"
-    }
-    if fixtureEntries[i]["id"] as? String == copiedFile.id { fixtureEntries[i]["kind"] = "files" }
-}
-fixture["entries"] = fixtureEntries
-try JSONSerialization.data(withJSONObject: fixture).write(to: index, options: .atomic)
+let secretURL = root.appendingPathComponent("copied-secret.txt")
+try "FILE_CONTENT_MUST_NOT_BE_READ".write(to: secretURL, atomically: true, encoding: .utf8)
+let fileItem = NSPasteboardItem(); fileItem.setString(secretURL.absoluteString, forType: .fileURL)
+imageBoard.clearContents(); _ = imageBoard.writeObjects([fileItem])
+let copiedFile = try store.importContent(from: imageBoard)!
+try store.setPinned(id: copiedFile.id, pinboardID: board.id, pinned: true)
 
 func request(_ server: ClipboardMCPServer, _ method: String, _ params: [String: Any] = [:], id: Any = 1) -> [String: Any] {
     let data = try! JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "method": method, "params": params])
@@ -169,10 +167,33 @@ let responses = try responseLines.map { try JSONSerialization.jsonObject(with: D
 check(responses.compactMap { $0["id"] as? Int } == [1, 2, 3], "Stdio response IDs preserve ordering")
 check(isToolError(responses[1]), "Stdio subprocess obeys the persisted disabled setting")
 
-let original = try Data(contentsOf: index)
-try Data("broken storage".utf8).write(to: index, options: .atomic)
-check(isToolError(tool(server, "clipboard_search")), "Unreadable state fails closed")
-check(try Data(contentsOf: index) == Data("broken storage".utf8), "Read-only MCP never overwrites unreadable state")
-try original.write(to: index, options: .atomic)
+// Multi-instance warm MCP readers + embedded U+0000 + tombstone fail-closed verification
+try settings { $0.mcpEnabled = true; $0.mcpIncludeHistory = true }
+let nulEntry = try store.addText("mcp\0nul-safe-body", pinboardID: board.id)
+let warmServer2 = ClipboardMCPServer(directory: directory)
+_ = initialize(warmServer2)
+check((payload(tool(warmServer2, "clipboard_get", ["id": nulEntry.id]))["item"] as? [String: Any])?["text"] as? String == "mcp\0nul-safe-body",
+      "Warm SQLite MCP reader preserves embedded U+0000 bytes")
+check(!isToolError(tool(server, "clipboard_search", ["query": "nul-safe-body"])), "First warm MCP server sees new entry")
+try settings { $0.mcpEnabled = false }
+check(isToolError(tool(server, "clipboard_search")), "First warm MCP server immediately denies after revocation")
+check(isToolError(tool(warmServer2, "clipboard_get", ["id": nulEntry.id])), "Second warm MCP server immediately denies after revocation")
+
+let tombstoneIndex = directory.appendingPathComponent("state.json")
+let originalTombstone = try Data(contentsOf: tombstoneIndex)
+try Data("broken storage".utf8).write(to: tombstoneIndex, options: .atomic)
+check(isToolError(tool(server, "clipboard_search")), "Tampered tombstone/state fails closed")
+check(try Data(contentsOf: tombstoneIndex) == Data("broken storage".utf8), "Read-only MCP never overwrites unreadable state")
+try originalTombstone.write(to: tombstoneIndex, options: .atomic)
+
+let dbFile = directory.appendingPathComponent("clipboard.sqlite")
+let originalDB = try Data(contentsOf: dbFile)
+try Data("corrupted sqlite header".utf8).write(to: dbFile, options: .atomic)
+check(isToolError(tool(ClipboardMCPServer(directory: directory), "clipboard_search")) || errorCode(tool(ClipboardMCPServer(directory: directory), "clipboard_search")) == -32002,
+      "Corrupted SQLite database never leaks data")
+let corruptInitialized = ClipboardMCPServer(directory: directory)
+_ = initialize(corruptInitialized)
+check(isToolError(tool(corruptInitialized, "clipboard_search")), "Corrupted SQLite database fails closed after initialize")
+try originalDB.write(to: dbFile, options: .atomic)
 if failures > 0 { exit(1) }
 print("PASS: MCP lifecycle, scope, revocation, bounded data, validation, OCR, file isolation and stdio transport")
