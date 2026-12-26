@@ -1,5 +1,7 @@
 import Cocoa
 import CoreText
+import Darwin
+import SQLite3
 
 let root = FileManager.default.temporaryDirectory.appendingPathComponent("rightclick-clipboard-tests-" + UUID().uuidString)
 let board = NSPasteboard(name: NSPasteboard.Name("rightclick.tests." + UUID().uuidString))
@@ -439,4 +441,65 @@ while asyncResults.isEmpty && Date() < asyncDeadline {
     RunLoop.current.run(until: Date().addingTimeInterval(0.02))
 }
 check(asyncResults.last == [entryA.id], "latest async search generation delivers exact result")
+
+// Verify SQLite BLOB pinboard_ids_json != X'5b5d' does not leak expired unpinned rows in searchAsync.
+var retentionPerfSettings = perfStore.settings; retentionPerfSettings.retentionDays = 7
+try perfStore.updateSettings(retentionPerfSettings)
+let expiredCandidate = try perfStore.addText("RETENTION_BLOB_PROBE expired unpinned")
+let pinnedCandidate = try perfStore.addText("RETENTION_BLOB_PROBE old pinned")
+let perfBoardPin = try perfStore.addPinboard(name: "保留测试")
+try perfStore.setPinned(id: pinnedCandidate.id, pinboardID: perfBoardPin.id, pinned: true)
+do {
+    var rawDB: OpaquePointer?
+    let dbPath = perfRoot.appendingPathComponent("clipboard.sqlite").path
+    check(sqlite3_open_v2(dbPath, &rawDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, "open perf sqlite for backdating")
+    let tenDaysAgo = Date().addingTimeInterval(-10 * 86400).timeIntervalSinceReferenceDate
+    _ = sqlite3_exec(rawDB, "UPDATE entries SET updated_at = \(tenDaysAgo) WHERE id IN ('\(expiredCandidate.id)', '\(pinnedCandidate.id)');", nil, nil, nil)
+    sqlite3_close_v2(rawDB)
+}
+let reopenedPerf = ClipboardStore(directory: perfRoot)
+var retentionSearchIDs: [String]?
+_ = reopenedPerf.searchAsync(text: "RETENTION_BLOB_PROBE") { matches in
+    retentionSearchIDs = matches.map(\.id)
+}
+let retentionDeadline = Date().addingTimeInterval(3)
+while retentionSearchIDs == nil && Date() < retentionDeadline {
+    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+}
+check(retentionSearchIDs == [pinnedCandidate.id], "async SQLite search filters out expired unpinned BLOB=[] rows while keeping pinned rows")
+
+// Verify Finder file:///.file/id=6571367.<ino> reference URLs are normalized to path URLs on capture
+// so deleting/replacing the file still displays the filename and triggers the missing-file check on write().
+let refFile = root.appendingPathComponent("finder-ref.txt")
+try Data("finder reference".utf8).write(to: refFile)
+let cfRef = CFURLCreateFileReferenceURL(nil, refFile as CFURL, nil)!.takeRetainedValue()
+let rawRefString = CFURLGetString(cfRef)! as String
+check(rawRefString.hasPrefix("file:///.file/id="), "CFURL produces real Finder file-reference URL")
+let finderRefItem = NSPasteboardItem()
+finderRefItem.setData(Data(rawRefString.utf8), forType: .fileURL)
+perfBoard.clearContents(); _ = perfBoard.writeObjects([finderRefItem])
+let capturedRef = try reopenedPerf.capture(from: perfBoard, sourceApp: "Finder", sourceBundleID: "com.apple.finder")!
+try FileManager.default.removeItem(at: refFile)
+check(reopenedPerf.fileURLs(id: capturedRef.id).first?.lastPathComponent == "finder-ref.txt",
+      "deleted Finder file-reference copy retains its normalized file path URL")
+expectFailure("pasting a deleted Finder file-reference copy fails closed instead of writing a dead inode reference") {
+    try reopenedPerf.write(id: capturedRef.id, to: perfBoard)
+}
+
+// Verify a stray 0-byte clipboard.sqlite placeholder alongside a valid v1 state.json migrates cleanly without conflict.
+let zeroByteRoot = root.appendingPathComponent("zero-byte-placeholder-migration")
+try FileManager.default.createDirectory(at: zeroByteRoot, withIntermediateDirectories: true)
+var zeroV1 = LegacyClipboardStateV1()
+zeroV1.settings = ClipboardSettings(enabled: true, paused: false, retentionDays: 30, mcpEnabled: true, mcpIncludeHistory: true)
+zeroV1.entries = [ClipboardEntry(
+    id: UUID().uuidString, title: "v1 item", text: "survives 0-byte sqlite placeholder",
+    kind: "text", sourceApp: "Notes", sourceBundleID: "com.apple.Notes",
+    createdAt: Date(), updatedAt: Date(), pinboardIDs: [], ocrText: "", fingerprint: "fp-zero"
+)]
+try JSONEncoder().encode(zeroV1).write(to: zeroByteRoot.appendingPathComponent("state.json"))
+try Data().write(to: zeroByteRoot.appendingPathComponent("clipboard.sqlite"))
+let migratedFromZero = ClipboardStore(directory: zeroByteRoot)
+check(migratedFromZero.lastError == nil && migratedFromZero.entries.map(\.text) == ["survives 0-byte sqlite placeholder"],
+      "0-byte clipboard.sqlite placeholder does not block v1 state.json migration")
+
 print("Clipboard core: \(checks) checks passed")

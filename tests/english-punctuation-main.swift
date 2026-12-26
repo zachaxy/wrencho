@@ -52,6 +52,37 @@ precondition(rewrite(key(kVK_ANSI_Comma, ",")) == 44)
 precondition(rewrite(key(kVK_ANSI_N, "n")) == nil)
 precondition(rewrite(key(kVK_Delete, "\u{7F}")) == nil)
 precondition(rewrite(key(kVK_ANSI_Comma, ",")) == 44)
+
+func shiftFlag(_ down: Bool) -> CGEvent {
+    let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Shift), keyDown: down)!
+    event.flags = down ? [.maskShift] : []
+    return event
+}
+// WeType / Sogou bare Shift tap toggles English sub-mode or commits raw Pinyin -> resets pendingLetters.
+precondition(rewrite(key(kVK_ANSI_N, "n")) == nil)
+precondition(rewrite(key(kVK_ANSI_I, "i")) == nil)
+filter.handleFlagsChanged(shiftFlag(true))
+filter.handleFlagsChanged(shiftFlag(false))
+precondition(rewrite(key(kVK_ANSI_Comma, "，")) == 44)
+
+// Holding Shift for a shifted character (e.g. Shift+') during composition is NOT a bare Shift tap.
+precondition(rewrite(key(kVK_ANSI_N, "n")) == nil)
+filter.handleFlagsChanged(shiftFlag(true))
+precondition(rewrite(key(kVK_ANSI_Quote, "“", .maskShift)) == nil)
+filter.handleFlagsChanged(shiftFlag(false))
+precondition(rewrite(key(kVK_Space, " ")) == nil)
+
+// CapsLock (.maskAlphaShift), Option+Delete, and sentence-ending ! / ? clear pendingLetters.
+precondition(rewrite(key(kVK_ANSI_N, "n")) == nil)
+precondition(rewrite(key(kVK_ANSI_A, "A", .maskAlphaShift)) == nil)
+precondition(rewrite(key(kVK_ANSI_Period, "。")) == 46)
+precondition(rewrite(key(kVK_ANSI_N, "n")) == nil)
+precondition(rewrite(key(kVK_Delete, "\u{7F}", .maskAlternate)) == nil)
+precondition(rewrite(key(kVK_ANSI_Period, "。")) == 46)
+precondition(rewrite(key(kVK_ANSI_N, "n")) == nil)
+precondition(rewrite(key(kVK_ANSI_Slash, "？", .maskShift)) == nil)
+precondition(rewrite(key(kVK_ANSI_Period, "。")) == 46)
+
 let monitor = EnglishPunctuationMonitor()
 monitor.update(bundleIDs: [])
 precondition(!monitor.isRunning && monitor.status.isEmpty)

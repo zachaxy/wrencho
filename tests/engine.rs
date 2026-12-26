@@ -928,3 +928,62 @@ fn crash_recovery_restores_unpublished_items_and_quarantines_ambiguous_items() {
             .any(|x| x["reason"] == "both_exist_source_cleanup_incomplete")
     );
 }
+
+#[test]
+fn copy_preserves_directory_and_ancestor_symlinks_and_rename_supports_case_only() {
+    use std::path::PathBuf;
+    let (t, mut e) = setup();
+    let target_dir = t.path().join("real_folder");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("inside.txt"), "payload").unwrap();
+
+    let dir_link = t.path().join("folder_shortcut");
+    std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+
+    // Symlink pointing to the destination directory itself: previously caused ditto infinite recursion!
+    let ancestor_link = t.path().join("ancestor_shortcut");
+    std::os::unix::fs::symlink(t.path(), &ancestor_link).unwrap();
+
+    let res = e
+        .execute(json!({
+            "cmd": "copy",
+            "paths": [&dir_link, &ancestor_link],
+            "dir": t.path(),
+        }))
+        .unwrap();
+    let copied = res["paths"].as_array().unwrap();
+    assert_eq!(copied.len(), 2);
+    for (idx, expected_target) in [target_dir.as_path(), t.path()].into_iter().enumerate() {
+        let out_path = PathBuf::from(copied[idx].as_str().unwrap());
+        let meta = fs::symlink_metadata(&out_path).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(fs::read_link(&out_path).unwrap(), expected_target);
+    }
+
+    // Case-only rename on default case-insensitive APFS must succeed, while colliding with a distinct file must fail.
+    let readme = t.path().join("readme.txt");
+    let other = t.path().join("other.txt");
+    fs::write(&readme, "case rename").unwrap();
+    fs::write(&other, "keep me").unwrap();
+
+    let renamed = e
+        .execute(json!({
+            "cmd": "rename",
+            "paths": [&readme],
+            "name": "README.txt",
+        }))
+        .unwrap();
+    let upper_path = PathBuf::from(renamed["paths"][0].as_str().unwrap());
+    assert_eq!(upper_path.file_name().unwrap(), "README.txt");
+    assert_eq!(fs::read_to_string(&upper_path).unwrap(), "case rename");
+
+    assert!(
+        e.execute(json!({
+            "cmd": "rename",
+            "paths": [&upper_path],
+            "name": "other.txt",
+        }))
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&other).unwrap(), "keep me");
+}

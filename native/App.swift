@@ -397,7 +397,16 @@ class AppController:NSObject,NSApplicationDelegate,WKScriptMessageHandler,WKNavi
         updateTrayAppearance()
         publish()
         if let m=monitor{NSEvent.removeMonitor(m);monitor=nil}
-        if config["cloudShortcut"] as? Bool ?? false{monitor=NSEvent.addGlobalMonitorForEvents(matching:[.rightMouseDown,.otherMouseDown]){e in if (e.type == .rightMouseDown && e.modifierFlags.contains(.shift)) || e.type == .otherMouseDown{self.cloudMenu()}}}
+        if config["cloudShortcut"] as? Bool ?? false {
+            monitor = NSEvent.addGlobalMonitorForEvents(matching: [.rightMouseDown, .otherMouseDown]) { [weak self] e in
+                guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else { return }
+                let isShiftRightClick = e.type == .rightMouseDown && e.modifierFlags.contains(.shift)
+                let isMiddleClick = e.type == .otherMouseDown && e.buttonNumber == 2
+                if isShiftRightClick || isMiddleClick {
+                    self?.cloudMenu()
+                }
+            }
+        }
     }
     private func updateTrayAppearance() {
         guard let status, let button = status.button else {

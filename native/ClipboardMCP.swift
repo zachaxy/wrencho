@@ -280,7 +280,7 @@ final class ClipboardMCPServer {
         let legacyURL = dir.appendingPathComponent("state.json")
         let fm = FileManager.default
 
-        let hasDB = fm.fileExists(atPath: dbURL.path)
+        let hasDB = fm.fileExists(atPath: dbURL.path) && !ClipboardSQLiteBridge.isEmptyPlaceholderDatabase(at: dbURL)
         let hasLegacy = fm.fileExists(atPath: legacyURL.path)
 
         if !hasDB {
@@ -417,7 +417,7 @@ final class ClipboardMCPServer {
 
         if name == "clipboard_pinboards" {
             var countStmt: OpaquePointer?
-            guard sqlite3_prepare_v2(handle, "SELECT updated_at, pinboard_ids_json FROM entries WHERE pinboard_ids_json != '[]';", -1, &countStmt, nil) == SQLITE_OK else {
+            guard sqlite3_prepare_v2(handle, "SELECT updated_at, pinboard_ids_json FROM entries WHERE pinboard_ids_json != X'5b5d';", -1, &countStmt, nil) == SQLITE_OK else {
                 throw StorageUnavailable()
             }
             var counts = [String: Int]()
@@ -462,10 +462,10 @@ final class ClipboardMCPServer {
         var nextParam: Int32 = 1
 
         if !settings.mcpIncludeHistory {
-            clauses.append("pinboard_ids_json != '[]'")
+            clauses.append("pinboard_ids_json != X'5b5d'")
         } else if settings.retentionDays > 0 {
             let p = nextParam; nextParam += 1
-            clauses.append("(pinboard_ids_json != '[]' OR updated_at >= ?\(p))")
+            clauses.append("(pinboard_ids_json != X'5b5d' OR updated_at >= ?\(p))")
             let cutoff = oldest.timeIntervalSinceReferenceDate
             bindOps.append { sqlite3_bind_double($0, p, cutoff) }
         }

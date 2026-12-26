@@ -120,6 +120,15 @@ enum ClipboardSQLiteBridge {
     static func makeTombstoneData() -> Data {
         Data("{\"version\":\(tombstoneVersion)}".utf8)
     }
+
+    static func isEmptyPlaceholderDatabase(at dbURL: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dbURL.path) else { return false }
+        let dbSize = (try? fm.attributesOfItem(atPath: dbURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+        guard dbSize == 0 else { return false }
+        let walSize = (try? fm.attributesOfItem(atPath: dbURL.path + "-wal")[.size] as? NSNumber)?.int64Value ?? 0
+        return walSize == 0
+    }
 }
 
 struct ClipboardRepresentation: Codable {
@@ -284,8 +293,18 @@ final class ClipboardStore {
         self.directory = directory ?? root.appendingPathComponent("clipboard", isDirectory: true)
 
         let fm = FileManager.default
-        let hasDB = fm.fileExists(atPath: databaseURL.path)
+        var hasDB = fm.fileExists(atPath: databaseURL.path)
         let hasLegacy = fm.fileExists(atPath: legacyIndexURL.path)
+        if hasDB, ClipboardSQLiteBridge.isEmptyPlaceholderDatabase(at: databaseURL) {
+            let legacyIsTombstone = hasLegacy
+                && (try? Data(contentsOf: legacyIndexURL)).map(ClipboardSQLiteBridge.isValidTombstoneData) == true
+            if !legacyIsTombstone {
+                for suffix in ["", "-wal", "-shm"] {
+                    try? fm.removeItem(atPath: databaseURL.path + suffix)
+                }
+                hasDB = false
+            }
+        }
         guard hasDB || hasLegacy else { return }
 
         do {
@@ -664,6 +683,9 @@ final class ClipboardStore {
         try raw.write(to: migrationBackupURL, options: .atomic)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: migrationBackupURL.path)
 
+        if ClipboardSQLiteBridge.isEmptyPlaceholderDatabase(at: databaseURL) {
+            try? fm.removeItem(at: databaseURL)
+        }
         try fm.moveItem(at: stagingDBURL, to: databaseURL)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: databaseURL.path)
 
@@ -1119,7 +1141,13 @@ final class ClipboardStore {
         for item in items {
             var representations = [ClipboardRepresentation]()
             for type in item.types where supported.contains(type.rawValue) {
-                guard let data = item.data(forType: type), !data.isEmpty else { continue }
+                guard var data = item.data(forType: type), !data.isEmpty else { continue }
+                if type == .fileURL,
+                   let raw = String(data: data, encoding: .utf8),
+                   let parsed = URL(string: raw),
+                   let resolved = (parsed as NSURL).filePathURL {
+                    data = Data(resolved.absoluteString.utf8)
+                }
                 size += data.count
                 guard size <= Self.maximumCaptureBytes else { throw error("此条剪贴板内容超过 32 MB，已跳过记录。") }
                 representations.append(ClipboardRepresentation(type: type.rawValue, data: data))
@@ -1379,7 +1407,7 @@ final class ClipboardStore {
             if retentionDays > 0 {
                 let oldest = Date().addingTimeInterval(-Double(retentionDays) * 86400).timeIntervalSinceReferenceDate
                 let p = nextParam; nextParam += 1
-                clauses.append("(pinboard_ids_json != '[]' OR updated_at >= ?\(p))")
+                clauses.append("(pinboard_ids_json != X'5b5d' OR updated_at >= ?\(p))")
                 bindOps.append { sqlite3_bind_double($0, p, oldest) }
             }
             if let kind, !kind.isEmpty {

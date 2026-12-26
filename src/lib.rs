@@ -861,7 +861,18 @@ impl Engine {
                     self.ensure_no_inflight_overlap_locked(&p)?;
                 }
                 let dest = p[0].parent().unwrap().join(files::name(strv(&v, "name")?)?);
-                files::rename_exclusive(&p[0], &dest)?;
+                let is_case_only_same_file = p[0] != dest
+                    && fs::symlink_metadata(&p[0])
+                        .ok()
+                        .zip(fs::symlink_metadata(&dest).ok())
+                        .is_some_and(|(ma, mb)| {
+                            ma.st_dev() == mb.st_dev() && ma.st_ino() == mb.st_ino()
+                        });
+                if is_case_only_same_file {
+                    fs::rename(&p[0], &dest)?;
+                } else {
+                    files::rename_exclusive(&p[0], &dest)?;
+                }
                 Ok(out(dest))
             }
             "hidden" => {

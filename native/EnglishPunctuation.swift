@@ -4,14 +4,48 @@ import Carbon
 /// Tracks only an estimated length; the composing text stays in the input method.
 struct EnglishPunctuationFilter {
     private var pendingLetters = 0
+    private var bareShiftCandidate = false
 
-    mutating func reset() { pendingLetters = 0 }
+    mutating func reset() {
+        pendingLetters = 0
+        bareShiftCandidate = false
+    }
+
+    mutating func handleFlagsChanged(_ event: CGEvent) {
+        let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = event.flags
+        let nonShiftModifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]
+        guard key == kVK_Shift || key == kVK_RightShift else {
+            if !flags.intersection(nonShiftModifiers).isEmpty {
+                bareShiftCandidate = false
+            }
+            return
+        }
+        if flags.contains(.maskShift) {
+            bareShiftCandidate = flags.intersection(nonShiftModifiers).isEmpty
+        } else if bareShiftCandidate {
+            bareShiftCandidate = false
+            pendingLetters = 0
+        }
+    }
 
     mutating func replacement(for event: CGEvent, usesInputMethod: Bool) -> UniChar? {
+        bareShiftCandidate = false
         let flags = event.flags
-        let shortcuts: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]
-        guard flags.intersection(shortcuts).isEmpty else { return nil }
+        if flags.contains(.maskAlphaShift) {
+            reset()
+            return nil
+        }
         let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        let shortcuts: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]
+        if !flags.intersection(shortcuts).isEmpty {
+            if key == kVK_Delete || key == kVK_ForwardDelete {
+                reset()
+            } else if flags.contains(.maskControl), [kVK_ANSI_U, kVK_ANSI_W, kVK_ANSI_K].contains(key) {
+                reset()
+            }
+            return nil
+        }
         switch key {
         case kVK_Return, kVK_ANSI_KeypadEnter, kVK_Escape, kVK_Tab, kVK_Space:
             reset()
@@ -39,6 +73,9 @@ struct EnglishPunctuationFilter {
         // command. Let the input method finish interpreting the pending word.
         if pendingLetters > 0 {
             if character == 39 { pendingLetters += 1 } // A Pinyin syllable separator is editable.
+            else if character == 33 || character == 63 || character == 0xFF01 || character == 0xFF1F {
+                reset() // Sentence-ending ! / ? directly commits the active IME candidate.
+            }
             return nil
         }
         let ascii: UniChar
@@ -87,7 +124,7 @@ final class EnglishPunctuationMonitor {
         }
         if isRunning { return }
         removeTap()
-        let events: [CGEventType] = [.keyDown, .leftMouseDown]
+        let events: [CGEventType] = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let mask = events.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let newTap = CGEvent.tapCreate(tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap,
                                              options: .defaultTap, eventsOfInterest: mask,
@@ -133,7 +170,11 @@ final class EnglishPunctuationMonitor {
             }
             return
         }
-        if type == .leftMouseDown { filter.reset(); return }
+        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown { filter.reset(); return }
+        if type == .flagsChanged {
+            filter.handleFlagsChanged(event)
+            return
+        }
         guard type == .keyDown, !IsSecureEventInputEnabled(),
               let app = NSWorkspace.shared.frontmostApplication,
               let bundle = app.bundleIdentifier, bundleIDs.contains(bundle) else { return }

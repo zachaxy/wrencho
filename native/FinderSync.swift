@@ -49,7 +49,22 @@ final class RustClickFinderSync:FIFinderSync {
         return FinderMenu.build(settings,hasSelection:!(control.selectedItemURLs() ?? []).isEmpty,
                                 toolbar:kind == .toolbarItemMenu,action:#selector(action(_:)),target:self,store:actions)
     }
-    @objc func action(_ item:NSMenuItem){guard var request=actions.request(for:item)else{return};let c=FIFinderSyncController.default();let selected=c.selectedItemURLs() ?? [];let target=c.targetedURL();request["paths"]=selected.map{$0.path};if let t=target{let directory=(try? t.resourceValues(forKeys:[.isDirectoryKey]))?.isDirectory ?? false;request["dir"]=directory ? t.path:t.deletingLastPathComponent().path}else{request["dir"]=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop").path};if ["compress","compress7z","encrypt","extract"].contains(request["cmd"] as? String ?? ""),let first=selected.first {request["dir"]=first.deletingLastPathComponent().path};guard let data=try? JSONSerialization.data(withJSONObject:request),let s=String(data:data,encoding:.utf8)else{return};let id=UUID().uuidString;let board=NSPasteboard(name:NSPasteboard.Name("dev.rustclick.request."+id));board.clearContents();board.setString(s,forType:.string);
+    @objc func action(_ item:NSMenuItem){
+        guard var request=actions.request(for:item)else{return}
+        let c=FIFinderSyncController.default()
+        let selected=c.selectedItemURLs() ?? []
+        let target=c.targetedURL()
+        request["paths"]=selected.map{$0.path}
+        if let t=target {
+            let directory=(try? t.resourceValues(forKeys:[.isDirectoryKey]))?.isDirectory ?? false
+            request["dir"]=directory ? t.path:t.deletingLastPathComponent().path
+        } else if let first=selected.first {
+            request["dir"]=first.deletingLastPathComponent().path
+        }
+        if ["compress","compress7z","encrypt","extract","convert"].contains(request["cmd"] as? String ?? ""),let first=selected.first {
+            request["dir"]=first.deletingLastPathComponent().path
+        }
+        guard let data=try? JSONSerialization.data(withJSONObject:request),let s=String(data:data,encoding:.utf8)else{return};let id=UUID().uuidString;let board=NSPasteboard(name:NSPasteboard.Name("dev.rustclick.request."+id));board.clearContents();board.setString(s,forType:.string);
         let appURL = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let requestURL = URL(string:"rustclick://request?id="+id)!
         NSWorkspace.shared.open([requestURL], withApplicationAt:appURL,

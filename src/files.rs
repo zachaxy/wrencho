@@ -144,12 +144,23 @@ pub fn unique(dir: &Path, filename: &str) -> Result<PathBuf> {
     bail!("同名文件过多")
 }
 pub fn rename_exclusive(a: &Path, b: &Path) -> Result<()> {
-    let a = CString::new(a.as_os_str().as_bytes())?;
-    let b = CString::new(b.as_os_str().as_bytes())?;
-    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
+    let c_a = CString::new(a.as_os_str().as_bytes())?;
+    let c_b = CString::new(b.as_os_str().as_bytes())?;
+    if unsafe { libc::renamex_np(c_a.as_ptr(), c_b.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
     }
-    Ok(())
+    let err = std::io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
+    ) {
+        if exists(b) {
+            return Err(std::io::Error::from_raw_os_error(libc::EEXIST).into());
+        }
+        fs::rename(a, b)?;
+        return Ok(());
+    }
+    Err(err.into())
 }
 pub fn write_new(p: &Path, data: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new().write(true).create_new(true).open(p)?;
@@ -243,7 +254,10 @@ pub fn copy_one(src: &Path, dest: &Path) -> Result<()> {
         .with_context(|| format!("文件不存在或无法读取：{}", src.display()))?;
     let tmp = dest.parent().unwrap().join(format!(".rustclick-{}", id()));
     let result = (|| {
-        if meta.file_type().is_file() {
+        if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(src)?;
+            std::os::unix::fs::symlink(link_target, &tmp)?;
+        } else if meta.file_type().is_file() {
             copy_regular_file(src, &tmp)?;
         } else {
             run(Command::new("/usr/bin/ditto")
